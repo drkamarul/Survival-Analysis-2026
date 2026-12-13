@@ -1,0 +1,819 @@
+---
+title: "Survival Analysis for Health and Medicine"
+subtitle: "Practical Note — the REAAAPP workflow in R"
+author: "Prof. Dr. Kamarul Imran Musa"
+date: today
+format:
+  html:
+    theme: cosmo
+    highlight-style: github
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    number-sections: true
+    embed-resources: true
+    code-fold: true
+    code-summary: "Show code"
+    code-tools: true
+    df-print: default
+    fig-width: 7
+    fig-height: 4.5
+    fig-align: center
+    tbl-cap-location: top
+bibliography: references.bib
+link-citations: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+This note is the hands-on companion to the lecture note of the same title. It
+runs the same analysis, on the same data, and produces the same numbers — but
+here the code is the point. Every stage follows **REAAAPP**: **P**repare,
+**R**ead, **E**xplore, **A**ssume, **A**pply, **A**ssess, **P**resent,
+**P**ublish. Theory is kept to a minimum; for the concepts see the lecture note
+and @hosmer2008.
+
+# Prepare
+
+## Packages
+
+```{r}
+#| label: packages
+Sys.setlocale("LC_ALL", "C.UTF-8")
+library(tidyverse)   # dplyr, ggplot2, purrr, readr, forcats, stringr
+library(survival)    # Surv(), survfit(), coxph(), cox.zph(), survdiff()
+library(ggsurvfit)   # tidy, ggplot2-native survival curves
+library(gtsummary)   # publication tables: tbl_summary(), tbl_regression()
+library(broom)       # tidy(), glance(), augment() for model output
+library(readxl)      # read_excel()
+library(janitor)     # clean_names()
+library(here)        # project-relative file paths
+library(patchwork)   # combine ggplots
+```
+
+| Package | Key functions used here | Role |
+|:--|:--|:--|
+| **survival** | `Surv()`, `survfit()`, `survdiff()`, `coxph()`, `cox.zph()`, `basehaz()`, `residuals()`, `vcov()` | All estimation and diagnostics |
+| **ggsurvfit** | `survfit2()`, `ggsurvfit()`, `add_confidence_interval()`, `add_risktable()` | Survival curves that behave like ordinary `ggplot` objects |
+| **gtsummary** | `tbl_summary()`, `tbl_regression()`, `tbl_merge()` | Baseline and regression tables |
+| **broom** | `tidy()`, `glance()` | Turn model objects into tibbles you can `mutate()` and `filter()` |
+| **purrr** | `map()`, `list_rbind()`, `imap()` | Fit and collect many models without a `for` loop |
+
+: Packages and their role in this workflow {#tbl-pkgs}
+
+`ggsurvfit` is preferred over `survminer` because it returns genuine `ggplot`
+objects that accept the usual `+ scale_*()` and `+ theme()` layers, and because
+it is written by the `gtsummary` author, so the two compose cleanly.
+
+## Project layout
+
+```
+Survival_Analysis_2026.Rproj
+├── data/stroke_data_cooked_kim.xlsx   # read-only
+├── R/prepare_data.R                   # the single recoding script
+├── lecture/                           # lecture note + references.bib
+└── practical/                         # this file + references.bib
+```
+
+Paths use `here::here()`, never `setwd()` or an absolute path, so the document
+renders on any machine.
+
+# Read
+
+```{r}
+#| label: read-data
+source(here::here("R", "prepare_data.R"))
+stroke <- prepare_stroke()
+
+glimpse(stroke, width = 78)
+```
+
+::: {.callout-important}
+## Please read: the data owner has altered some observations
+
+The dataset used here, `stroke_data_cooked_kim.xlsx`, is **not the raw clinical
+extract**. As the owner of these data I have deliberately edited a number of
+observations before releasing them for teaching.
+
+Specifically, 53 records carried a GCS reduction of 15, which implies a Glasgow
+Coma Scale of 0 — impossible, since the scale floors at 3. Those values have been
+**recoded to 0**. A stroke-subtype variable that appeared in earlier working
+files has also been removed.
+
+**The intention is to make learning easier and the analysis less complicated.**
+With the impossible values removed, the scale of the continuous covariates
+behaves sensibly, the proportional hazards assumption is broadly satisfied, and
+the diagnostics are no longer dominated by a handful of contradictory records —
+so you can concentrate on the method rather than on data repair.
+
+Two consequences you should keep in mind. First, **the estimates in this note are
+not publishable findings about stroke mortality**; they are teaching output from
+an edited dataset. Second, in your own work the editing step is exactly where the
+hardest judgements live, and it must be documented, justified and reported —
+never done silently.
+:::
+
+The recoding rules, in `dplyr` terms:
+
+```{r}
+#| label: recode-shown
+#| eval: false
+readxl::read_excel(path) |>
+  janitor::clean_names() |>
+  select(-any_of("who")) |>              # undocumented column, not modelled
+  mutate(
+    sex       = factor(sex, levels = c(0, 1), labels = c("Female", "Male")),
+    # ethnicity collapsed to TWO levels: A = code 1, B = codes 2, 3 and 4
+    ethnicity = factor(if_else(ethnicity == 1, "A", "B"), levels = c("A", "B")),
+    married   = factor(married, levels = 1:3, labels = c("A", "B", "C")),
+    across(c(dm, hpt, ckd, af, hf_ihd, lipid, smoke),
+           ~ factor(.x, levels = c(0, 1), labels = c("No", "Yes"))),
+    nihss     = factor(nihss, levels = 1:5),   # ordinal severity band
+    gcs_reduct = as.numeric(gcs_reduct)        # continuous
+  )
+```
+
+Ethnicity is collapsed to two levels because the smallest original category had
+five patients and **no deaths**, which makes its coefficient inestimable.
+Categories are labelled with letters, not numbers, so nobody mistakes a factor
+level for a quantity.
+
+```{r}
+#| label: audit
+coding_audit(stroke) |>
+  gt::gt() |>
+  gt::tab_header(title = "Coding audit: levels, censored and events")
+```
+
+Run this audit every time. It confirms the row and event counts survive the
+recoding and — more importantly — that **every factor level contains at least one
+event**, which is what makes the models estimable.
+
+# Explore
+
+```{r}
+#| label: person-time
+stroke |>
+  summarise(n = n(), events = sum(status), censored = sum(status == 0),
+            person_month = sum(dur_month),
+            rate_per_100pm = 100 * sum(status) / sum(dur_month),
+            median_fu = median(dur_month)) |>
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+```
+
+272 deaths (28.6%) over 16,326 person-months — a crude rate of 1.67 per 100
+person-months. Censoring is heavy, which is why survival methods rather than
+logistic regression are needed.
+
+```{r}
+#| label: tbl-one
+#| tbl-cap: "Baseline characteristics by survival status."
+stroke |>
+  select(status, all_of(covars_all)) |>
+  mutate(status = factor(status, levels = c(0, 1),
+                         labels = c("Censored", "Died"))) |>
+  tbl_summary(by = status, label = as.list(covars_labels),
+              statistic = list(all_continuous() ~ "{median} ({p25}, {p75})")) |>
+  add_overall() |> add_p() |> bold_labels()
+```
+
+Patients who died were older, more often diabetic, and concentrated in the higher
+NIHSS bands. Note the direction of the lipid variable: an abnormal lipid profile
+is **more** common among survivors, the first sign of the implausible protective
+association that reappears in every model below.
+
+```{r}
+#| label: fig-km
+#| fig-cap: "Kaplan–Meier estimates: overall (left) and by NIHSS band (right)."
+#| fig-width: 9
+#| fig-height: 4
+p1 <- survfit2(Surv(dur_month, status) ~ 1, data = stroke) |>
+  ggsurvfit(linewidth = 0.9) + add_confidence_interval() +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(x = "Months", y = "Survival probability", title = "Overall")
+
+p2 <- survfit2(Surv(dur_month, status) ~ nihss, data = stroke) |>
+  ggsurvfit(linewidth = 0.8) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(x = "Months", y = NULL, title = "By NIHSS band") +
+  theme(legend.position = "bottom")
+
+p1 + p2
+```
+
+```{r}
+#| label: km-summary
+km_all <- survfit(Surv(dur_month, status) ~ 1, data = stroke)
+summary(km_all, times = c(6, 12, 24, 36, 48))
+```
+
+Survival at 6 months is 0.826 (95% CI 0.803 to 0.851) and at 36 months 0.628. The
+**median survival time is not reached** — the curve never falls to 0.5, and
+`survfit` reports `NA`. That is the correct answer, not a failure.
+
+```{r}
+#| label: tests
+test_tbl <- function(v) {
+  fml <- as.formula(paste0("Surv(dur_month, status) ~ ", v))
+  lr  <- survdiff(fml, data = stroke, rho = 0)     # log-rank
+  wil <- survdiff(fml, data = stroke, rho = 1)     # Wilcoxon (Peto-Peto)
+  tw  <- survdiff(fml, data = stroke, rho = 0.5)   # Tarone-Ware type
+  tibble(variable = v, test = c("Log-rank", "Wilcoxon", "Tarone-Ware"),
+         chisq = c(lr$chisq, wil$chisq, tw$chisq), df = length(lr$n) - 1) |>
+    mutate(p = pchisq(chisq, df, lower.tail = FALSE))
+}
+map(c("sex", "dm", "nihss", "hf_ihd", "lipid"), test_tbl) |> list_rbind() |>
+  mutate(chisq = round(chisq, 2), p = format.pval(p, digits = 3, eps = 1e-4))
+```
+
+`survdiff()`'s `rho` argument selects the weight: `rho = 0` is the log-rank,
+`rho = 1` the Peto-Peto (Wilcoxon-type), intermediate values give Tarone–Ware-like
+tests. All three agree here, suggesting the curves separate steadily rather than
+crossing. When they disagree, report more than one — the disagreement tells the
+reader whether the difference is early or late.
+
+# Assume
+
+| Assumption | Meaning | Check |
+|:--|:--|:--|
+| **Non-informative censoring** | Censored patients are, in risk terms, like those still followed | Not testable from data — design and follow-up. Inspect the censoring pattern by group |
+| **Correct scale of continuous covariates** | The log hazard is linear in the covariate | Martingale residuals; fractional polynomials (`mfp`) |
+| **Proportional hazards** | The hazard ratio is constant over time | Scaled Schoenfeld residuals — `cox.zph()` — plus plots |
+
+: The three assumptions and their checks {#tbl-assume}
+
+The Cox model needs **no** distributional assumption about survival time — that
+is what "semiparametric" buys you.
+
+```{r}
+#| label: fig-scale
+#| fig-cap: "Martingale residuals from the null model, smoothed against each continuous covariate."
+#| fig-height: 3.4
+null_fit <- coxph(Surv(dur_month, status) ~ 1, data = stroke)
+
+tibble(age = stroke$age, gcs_reduct = stroke$gcs_reduct,
+       mart = residuals(null_fit, type = "martingale")) |>
+  pivot_longer(c(age, gcs_reduct)) |>
+  ggplot(aes(value, mart)) +
+  geom_point(alpha = 0.15, size = 0.7) +
+  geom_smooth(method = "loess", formula = y ~ x, se = FALSE, colour = "steelblue") +
+  facet_wrap(~ name, scales = "free_x") +
+  labs(x = NULL, y = "Martingale residual") + theme_minimal(base_size = 11)
+```
+
+A fractional polynomial search (`mfp`) selects the **first power of both age and
+GCS reduction** — that is, both linear — so the scale assumption is confirmed
+rather than assumed. Keep the terms linear.
+
+# Apply
+
+## Simple Cox models, one covariate at a time
+
+`purrr` earns its place here: 13 models, no loop.
+
+```{r}
+#| label: simple-cox
+fit_simple <- function(v) {
+  m   <- coxph(as.formula(paste0("Surv(dur_month, status) ~ ", v)), data = stroke)
+  lrt <- summary(m)$logtest
+  broom::tidy(m, conf.int = TRUE) |>
+    mutate(variable = v, hr = exp(estimate),
+           hr_lcl = exp(conf.low), hr_ucl = exp(conf.high),
+           lrt_p = unname(lrt["pvalue"]), .before = 1)
+}
+simple <- map(covars_all, fit_simple) |> list_rbind()
+
+simple |> distinct(variable, lrt_p) |> mutate(in_pool = lrt_p < 0.20) |>
+  arrange(lrt_p) |>
+  mutate(lrt_p = format.pval(lrt_p, digits = 3, eps = 1e-4))
+```
+
+`broom::tidy()` is the key move: it turns each `coxph` object into a tibble, so 13
+models become one data frame you can sort, filter and flag. Twelve of the thirteen
+clear the $p < 0.20$ screening threshold. That threshold is deliberately
+permissive — its job is not to find significant variables but to avoid discarding
+one that looks weak alone yet is an important confounder in the full model.
+
+### Interpreting one categorical covariate: diabetes
+
+```{r}
+#| label: dm-simple
+simple |> filter(term == "dmYes") |>
+  select(estimate, std.error, conf.low, conf.high, hr, hr_lcl, hr_ucl) |>
+  mutate(across(everything(), ~ round(.x, 4)))
+```
+
+- **Log hazard.** $\hat\beta = 0.367$ (95% CI 0.127 to 0.606) — diabetes raises
+  the log hazard of death by 0.367 units. The interval excludes zero.
+- **Hazard ratio.** $\widehat{HR} = e^{0.367} = 1.44$ (95% CI 1.14 to 1.83).
+  Patients with diabetes die at 1.44 times the rate of those without, throughout
+  follow-up: a 44% higher death rate, possibly as little as 14% or as much as 83%.
+
+### Interpreting one numerical covariate: age
+
+```{r}
+#| label: age-simple
+ag <- simple |> filter(term == "age")
+tibble(per = c(1, 5, 10),
+       log_hr = ag$estimate * per,
+       hr  = exp(ag$estimate * per),
+       lcl = exp((ag$estimate - 1.96 * ag$std.error) * per),
+       ucl = exp((ag$estimate + 1.96 * ag$std.error) * per)) |>
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+- **Log hazard.** $\hat\beta = 0.0467$ per year; for 5 years, $5 \times 0.0467 = 0.234$.
+- **Hazard ratio.** $\widehat{HR} = 1.26$ per 5 years (95% CI 1.20 to 1.33) — the
+  death rate rises about 26% for every extra five years, and because the model is
+  linear in age that holds whether the patient is 40 or 80.
+
+Always state the unit of change. "1.048 per year" and "1.26 per 5 years" are the
+same model.
+
+## Multiple Cox models: backward elimination
+
+```{r}
+#| label: backward
+pool_020 <- simple |> distinct(variable, lrt_p) |> filter(lrt_p < 0.20) |> pull(variable)
+
+backward <- function(pool, forced, label) {
+  vars <- union(forced, pool); path <- tibble()
+  repeat {
+    m <- coxph(as.formula(paste("Surv(dur_month, status) ~",
+                                paste(vars, collapse = " + "))), data = stroke)
+    cand <- setdiff(vars, forced)
+    if (!length(cand)) break
+    worst <- drop1(m, scope = cand, test = "Chisq") |>
+      as_tibble(rownames = "term") |> filter(term != "<none>") |>
+      slice_max(`Pr(>Chi)`, n = 1)
+    if (worst$`Pr(>Chi)` < 0.05) break
+    path <- bind_rows(path, tibble(model = label, removed = worst$term,
+                                   p = worst$`Pr(>Chi)`))
+    vars <- setdiff(vars, worst$term)
+  }
+  list(model = m, path = path, vars = vars)
+}
+
+ba <- backward(setdiff(pool_020, "nihss"), "gcs_reduct", "A")
+bb <- backward(setdiff(pool_020, "gcs_reduct"), "nihss", "B")
+bc <- backward(pool_020, c("gcs_reduct", "nihss"), "C")
+
+base_a <- ba$model; base_b <- bb$model; base_c <- bc$model
+
+tibble(model = c("A (GCS)", "B (NIHSS)", "C (both)"),
+       terms = c(paste(ba$vars, collapse = " + "),
+                 paste(bb$vars, collapse = " + "),
+                 paste(bc$vars, collapse = " + ")),
+       aic = c(AIC(base_a), AIC(base_b), AIC(base_c)),
+       concordance = c(summary(base_a)$concordance[1],
+                       summary(base_b)$concordance[1],
+                       summary(base_c)$concordance[1])) |>
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+`drop1(..., test = "Chisq")` gives the **likelihood-ratio** test for removing each
+term, which is the right test for a multi-level factor — a Wald test on
+individual design variables would not answer the question.
+
+**Model C wins** on AIC and concordance. Both severity measures stay significant
+when fitted together, so they are not redundant.
+
+## Adding one interaction
+
+```{r}
+#| label: int-screen
+ints <- as.vector(outer(c("age", "gcs_reduct"),
+                        c("nihss", "dm", "lipid", "hf_ihd", "ethnicity"),
+                        paste, sep = ":"))
+
+map(ints, function(ix) {
+  fit <- coxph(update(formula(base_c), paste("~ . +", ix)), data = stroke)
+  a   <- anova(base_c, fit)
+  tibble(interaction = ix, df = a$Df[2], chisq = a$Chisq[2],
+         p = a$`Pr(>|Chi|)`[2], aic = AIC(fit))
+}) |> list_rbind() |> arrange(p) |>
+  mutate(across(c(chisq, aic), ~ round(.x, 2)), p = round(p, 4))
+```
+
+Two interactions reach 5%. **`gcs_reduct:hf_ihd`** is the stronger, costs one
+degree of freedom, and is a **continuous × binary** interaction — the form that
+can be interpreted completely. It becomes the preferred model.
+
+```{r}
+#| label: final-model
+pref <- coxph(update(formula(base_c), ~ . + gcs_reduct:hf_ihd), data = stroke)
+
+broom::tidy(pref, conf.int = TRUE) |>
+  mutate(hr = exp(estimate), hr_lcl = exp(conf.low), hr_ucl = exp(conf.high)) |>
+  select(term, estimate, std.error, statistic, p.value, hr, hr_lcl, hr_ucl) |>
+  mutate(across(where(is.numeric), ~ round(.x, 4)))
+```
+
+::: {.callout-important}
+This model is fitted to **all 950 observations**. Section 6.3 shows that 16 are
+highly influential and what removing them would do — they are documented, not
+deleted.
+:::
+
+# Assess
+
+## Working out the interaction in code
+
+This is the section to practise. **Never read a hazard ratio for an interacting
+covariate straight off the coefficient table.** Extract the coefficients and the
+covariance matrix, then build the quantity you want.
+
+```{r}
+#| label: int-setup
+b  <- coef(pref)
+V  <- vcov(pref)
+ix <- "gcs_reduct:hf_ihdYes"
+
+c(beta_gcs = b[["gcs_reduct"]],
+  beta_hf  = b[["hf_ihdYes"]],
+  beta_int = b[[ix]]) |> round(4)
+```
+
+### Effect of GCS reduction, within each heart-disease group
+
+The log hazard change per unit of GCS reduction is $\beta_x$ when
+`hf_ihd = No` and $\beta_x + \beta_{xz}$ when `hf_ihd = Yes`. The standard error
+of the sum needs the **covariance term** — this is the step most often forgotten.
+
+```{r}
+#| label: slopes
+slopes <- tibble(
+  hf_ihd = c("No", "Yes"),
+  log_hr = c(b[["gcs_reduct"]], b[["gcs_reduct"]] + b[[ix]]),
+  se = c(sqrt(V["gcs_reduct", "gcs_reduct"]),
+         sqrt(V["gcs_reduct", "gcs_reduct"] + V[ix, ix] +
+                2 * V["gcs_reduct", ix]))
+) |>
+  mutate(hr = exp(log_hr), lcl = exp(log_hr - 1.96 * se),
+         ucl = exp(log_hr + 1.96 * se))
+
+slopes |> mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+> Among patients **without** heart disease, each one-unit rise in GCS reduction
+> raises the log hazard by 0.139, so the death rate is multiplied by **1.15**
+> (95% CI 1.08 to 1.23). Among patients **with** heart disease the same rise
+> raises the log hazard by 0.287, multiplying the death rate by **1.33**
+> (95% CI 1.22 to 1.46). Deepening impairment of consciousness is markedly more
+> dangerous when heart disease is present.
+
+### Effect of heart disease, at different values of GCS reduction
+
+This is the demonstration that matters. The log hazard ratio for heart disease is
+$\beta_z + \beta_{xz}x$ — a straight line in $x$ — and its standard error is a
+function of $x$ too. Write one function and evaluate it wherever you like.
+
+```{r}
+#| label: hr-at
+hr_hf_at <- function(x) {
+  est <- b[["hf_ihdYes"]] + x * b[[ix]]
+  se  <- sqrt(V["hf_ihdYes", "hf_ihdYes"] + x^2 * V[ix, ix] +
+                2 * x * V["hf_ihdYes", ix])
+  tibble(gcs = x, log_hr = est, se = se, hr = exp(est),
+         lcl = exp(est - 1.96 * se), ucl = exp(est + 1.96 * se),
+         p = 2 * pnorm(-abs(est / se)))
+}
+
+map(c(0, 1, 2, 3, 4, 5, 8, 10, 13), hr_hf_at) |> list_rbind() |>
+  mutate(across(c(log_hr, se), ~ round(.x, 3)),
+         across(c(hr, lcl, ucl), ~ round(.x, 2)),
+         p = format.pval(p, digits = 3, eps = 1e-4))
+```
+
+> At **GCS reduction 0** (fully alert), heart disease gives HR 1.13
+> (95% CI 0.76 to 1.67, p = 0.55) — the interval includes 1, so **no detectable
+> effect**. At **4**, HR 2.04 (1.40 to 2.97, p < 0.001). At **10**, HR 4.96
+> (2.09 to 11.81). The effect of heart disease is absent in alert patients and
+> grows steadily as consciousness deteriorates.
+>
+> This is why the main-effect coefficient for `hf_ihd` (p = 0.55 in the
+> coefficient table) must **not** be reported as "heart disease is not
+> significant". It is the effect at GCS reduction = 0 only.
+
+```{r}
+#| label: fig-int
+#| fig-cap: "Left: log hazard contributed by GCS reduction in each heart-disease group — two lines that diverge. Right: hazard ratio for heart disease across the range of GCS reduction, with 95% band."
+#| fig-width: 9
+#| fig-height: 3.8
+grid <- seq(0, max(stroke$gcs_reduct), by = 0.25)
+
+loghaz <- expand_grid(gcs = grid, hf_ihd = c("No", "Yes")) |>
+  mutate(log_hazard = if_else(hf_ihd == "No",
+                              b[["gcs_reduct"]] * gcs,
+                              b[["gcs_reduct"]] * gcs + b[["hf_ihdYes"]] +
+                                b[[ix]] * gcs))
+
+g1 <- ggplot(loghaz, aes(gcs, log_hazard, colour = hf_ihd)) +
+  geom_line(linewidth = 0.9) +
+  scale_colour_manual(values = c(No = "grey40", Yes = "firebrick"),
+                      name = "HF / IHD") +
+  labs(x = "GCS reduction", y = "Contribution to log hazard",
+       title = "Two diverging lines") +
+  theme_minimal(base_size = 11) + theme(legend.position = "bottom")
+
+g2 <- map(grid, hr_hf_at) |> list_rbind() |>
+  ggplot(aes(gcs, hr)) +
+  geom_ribbon(aes(ymin = lcl, ymax = ucl), fill = "firebrick", alpha = 0.15) +
+  geom_line(colour = "firebrick", linewidth = 0.9) +
+  geom_hline(yintercept = 1, linetype = 2, colour = "grey40") +
+  scale_y_log10(breaks = c(0.5, 1, 2, 4, 8, 16)) +
+  labs(x = "GCS reduction", y = "HR for HF / IHD (log scale)",
+       title = "HR across the range") +
+  theme_minimal(base_size = 11)
+
+g1 + g2
+```
+
+Without an interaction the two lines on the left would be **parallel**. The
+interaction makes them diverge, and the vertical gap between them at any GCS value
+is the log hazard ratio plotted on the right. The two panels are the same fact,
+drawn twice.
+
+## Proportional hazards
+
+```{r}
+#| label: zph
+zph <- cox.zph(pref, transform = "km")
+zph
+```
+
+```{r}
+#| label: zph-transforms
+map(c("km", "rank", "identity", "log"), function(tr) {
+  as_tibble(cox.zph(pref, transform = tr)$table, rownames = "term") |>
+    filter(term == "GLOBAL") |> mutate(transform = tr, .before = 1)
+}) |> list_rbind() |> mutate(across(where(is.numeric), ~ round(.x, 4)))
+```
+
+```{r}
+#| label: fig-zph
+#| fig-cap: "Scaled Schoenfeld residuals against transformed time."
+#| fig-width: 9
+#| fig-height: 3.2
+par(mfrow = c(1, 3), mar = c(4, 4, 2, 1))
+for (v in c("gcs_reduct", "age", "gcs_reduct:hf_ihd"))
+  plot(zph[v], resid = TRUE, se = TRUE, col = "steelblue", lwd = 2)
+par(mfrow = c(1, 1))
+```
+
+The global test is not significant with the KM (p = 0.075), rank (p = 0.29) or
+identity (p = 0.24) transforms, but is with $\ln t$ (p = 0.031). Term by term,
+mild non-proportionality appears in `gcs_reduct` (p = 0.018) and `age` (p = 0.032);
+NIHSS, diabetes, lipid, heart disease and the interaction are all fine.
+**Broadly acceptable, with a reservation** — report it that way rather than
+claiming the assumption holds outright.
+
+## Influential observations, and what removing them would do
+
+```{r}
+#| label: influence
+infl <- tibble(
+  id = stroke$id,
+  ld = residuals(pref, type = "dfbetas") |> apply(1, \(r) sum(r^2))
+)
+cutoff <- mean(infl$ld) + 3 * sd(infl$ld)
+
+flagged <- infl |> filter(ld > cutoff) |> arrange(desc(ld)) |>
+  left_join(stroke |> select(id, age, gcs_reduct, nihss, dm, hf_ihd,
+                             dur_month, status), by = "id")
+
+c(cutoff = round(cutoff, 4), n_flagged = nrow(flagged))
+flagged |> mutate(ld = round(ld, 3), dur_month = round(dur_month, 2))
+```
+
+`residuals(fit, type = "dfbetas")` returns one row per patient and one column per
+coefficient; the row-wise sum of squares condenses that into a single influence
+measure — the Cox analogue of Cook's distance. There is no universal cut-off, so
+one must be declared: here **mean + 3 SD**, flagging 16 of 950 patients.
+
+Most flagged patients are **NIHSS band 1** — the mildest severity band — who
+died. The model expects them to survive, and their deaths pull hard on the
+coefficients.
+
+```{r}
+#| label: tbl-infl-compare
+#| tbl-cap: "The preferred model with all observations and with the 16 highly influential ones removed. The difference column is the change in the log hazard."
+stroke_trim <- stroke |> filter(!id %in% flagged$id)
+pref_trim   <- coxph(formula(pref), data = stroke_trim)
+
+tid <- function(m) broom::tidy(m, conf.int = TRUE) |>
+  mutate(hr = exp(estimate))
+
+full_join(
+  tid(pref)      |> select(term, b_all = estimate, se_all = std.error, hr_all = hr),
+  tid(pref_trim) |> select(term, b_trim = estimate, se_trim = std.error, hr_trim = hr),
+  by = "term"
+) |>
+  mutate(diff_log_hazard = b_trim - b_all,
+         pct_change = 100 * (b_trim - b_all) / abs(b_all),
+         flag_20 = if_else(abs(pct_change) >= 20, "Yes", "")) |>
+  mutate(across(c(b_all, b_trim, diff_log_hazard), ~ round(.x, 3)),
+         across(c(hr_all, hr_trim), ~ round(.x, 2)),
+         pct_change = round(pct_change, 1))
+```
+
+```{r}
+#| label: infl-fit
+tibble(model = c("All observations", "Excluding 16 influential"),
+       n = c(nrow(stroke), nrow(stroke_trim)),
+       events = c(sum(stroke$status), sum(stroke_trim$status)),
+       concordance = c(summary(pref)$concordance[1],
+                       summary(pref_trim)$concordance[1])) |>
+  mutate(concordance = round(concordance, 3))
+```
+
+::: {.callout-warning}
+## Read this table carefully — it is a trap as much as a diagnostic
+
+The **NIHSS coefficients change by 75% to 790%**. Band 2 moves from −0.129 to
++0.889, flipping its hazard ratio from 0.88 to 2.43; band 5 moves from 1.468 to
+2.563. Age and GCS reduction, by contrast, barely move (about 5% and 7%).
+
+The reason is mechanical: NIHSS band 1 is the **reference category**, and nearly
+every flagged patient is a band 1 death. Removing them strips deaths out of the
+reference group, so the band 1 hazard collapses and every other band inflates
+relative to it. Nothing has been learnt about stroke severity — an artefact has
+been manufactured by deletion.
+
+Note also that AIC and the log partial likelihood of the two models are **not
+comparable**: they are computed on different samples (950 versus 934 patients).
+A "better" AIC after deleting observations means nothing at all.
+
+**All observations are therefore kept.** These patients are unusual, not wrong.
+Influence is a property to document, not a licence to delete.
+:::
+
+## Overall goodness-of-fit
+
+```{r}
+#| label: gof
+lp  <- predict(pref, type = "lp")
+grp <- cut(lp, breaks = quantile(lp, probs = seq(0, 1, length.out = 11)),
+           include.lowest = TRUE, labels = FALSE)
+
+anova(pref, coxph(update(formula(pref), ~ . + factor(grp)),
+                  data = stroke |> mutate(grp = grp)))
+```
+
+This is the Grønnesby–Borgan test [@gronnesby1996] in the form May and Hosmer
+[-@may1998] showed it takes: add indicators for deciles of the **risk score** and
+test them jointly. No evidence of lack of fit. Concordance is 0.777.
+
+# Present
+
+## The risk score
+
+The risk score is the linear predictor $\mathbf{x}'\hat{\boldsymbol{\beta}}$ —
+one number per patient, obtained with `predict(fit, type = "lp")`.
+
+```{r}
+#| label: risk-score
+risk <- tibble(id = stroke$id, lp = predict(pref, type = "lp"))
+summary(risk$lp)
+quantile(risk$lp, c(0, .25, .5, .75, 1)) |> round(3)
+```
+
+Because the Cox model has no intercept the score is **relative, not absolute**: a
+value of 1.5 corresponds to no particular probability. Only differences matter,
+and a difference of 1 between two patients is a hazard ratio of $e^1 = 2.72$.
+Here the spread from lowest to highest is about 6.54 log units, so the
+highest-risk patient in the cohort is dying at roughly $e^{6.54} \approx 690$
+times the rate of the lowest-risk one.
+
+```{r}
+#| label: fig-risk
+#| fig-cap: "Distribution of the risk score, with quartile boundaries."
+#| fig-height: 3.2
+ggplot(risk, aes(lp)) +
+  geom_histogram(bins = 40, fill = "steelblue", colour = "white") +
+  geom_vline(xintercept = quantile(risk$lp, c(.25, .5, .75)),
+             linetype = 2, colour = "grey30") +
+  labs(x = "Risk score (linear predictor)", y = "Patients") +
+  theme_minimal(base_size = 11)
+```
+
+## The regression table
+
+```{r}
+#| label: tbl-present
+#| tbl-cap: "The preferred model, log hazard and hazard ratio side by side."
+lbl <- list(gcs_reduct ~ "GCS reduction", age ~ "Age (years)",
+            nihss ~ "NIHSS band", dm ~ "Diabetes", lipid ~ "Abnormal lipid",
+            hf_ihd ~ "Heart failure / IHD", ethnicity ~ "Ethnicity")
+
+t1 <- tbl_regression(pref, exponentiate = FALSE, label = lbl) |>
+  add_n() |> modify_header(estimate ~ "**log HR**")
+t2 <- tbl_regression(pref, exponentiate = TRUE, label = lbl) |>
+  modify_header(estimate ~ "**HR**")
+
+tbl_merge(list(t1, t2), tab_spanner = c("**Log hazard**", "**Hazard ratio**"))
+```
+
+`tbl_regression(exponentiate = FALSE)` gives the log hazard, `TRUE` gives the
+hazard ratio, and `tbl_merge()` puts them side by side — which forces the reader
+to see that the two columns are the same estimate on different scales.
+
+**Do not quote the `hf_ihd` or `gcs_reduct` rows of this table as hazard ratios.**
+Both are involved in the interaction, so their single-number hazard ratios apply
+only at the other covariate's zero point. Present those two through the tables in
+Section 6.1 instead.
+
+## Adjusted survival curves
+
+```{r}
+#| label: fig-adjusted
+#| fig-cap: "Covariate-adjusted survival at three values of GCS reduction, by heart-disease status, with the other covariates at typical values."
+#| fig-height: 3.8
+nd <- expand_grid(gcs_reduct = c(0, 4, 8),
+                  hf_ihd = factor(c("No", "Yes"), levels = c("No", "Yes"))) |>
+  mutate(nihss = factor(3, levels = 1:5), age = mean(stroke$age),
+         dm = factor("No", levels = levels(stroke$dm)),
+         lipid = factor("No", levels = levels(stroke$lipid)),
+         ethnicity = factor("A", levels = levels(stroke$ethnicity)))
+
+sf <- survfit(pref, newdata = nd)
+
+tibble(time = sf$time, as_tibble(sf$surv)) |>
+  pivot_longer(-time, names_to = "k", values_to = "s") |>
+  mutate(idx = as.integer(str_remove(k, "V")),
+         GCS = factor(paste("GCS reduction =", nd$gcs_reduct[idx]),
+                      levels = paste("GCS reduction =", c(0, 4, 8))),
+         hf = nd$hf_ihd[idx]) |>
+  ggplot(aes(time, s, colour = hf)) +
+  geom_step(linewidth = 0.8) + facet_wrap(~ GCS) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  scale_colour_manual(values = c(No = "grey40", Yes = "firebrick"),
+                      name = "HF / IHD") +
+  labs(x = "Months since admission", y = "Adjusted survival probability") +
+  theme_minimal(base_size = 11) + theme(legend.position = "bottom")
+```
+
+Note `newdata =` — without it, `survfit()` on a model containing an interaction
+builds a curve at the column means of the design matrix, which corresponds to no
+real patient and which the package warns about. Always supply the patients you
+mean.
+
+## Reporting checklist
+
+- Report the **full fitted model**, not only the exposure of interest.
+- Give the **log hazard with its SE** and the **hazard ratio with its 95% CI**;
+  never form the ratio interval as $HR \pm 1.96\,SE$.
+- State the **unit of change** for every continuous covariate.
+- For interacting covariates, report a **table of hazard ratios across the range
+  of the modifier**, never a single number.
+- Report the proportional hazards check, and say plainly when it is only partly
+  satisfied.
+- Document influential observations and what retaining them means. Do not delete
+  them quietly.
+- State any editing of the data, and by whom.
+
+# Publish
+
+Deposit the data and the code, not just the manuscript:
+
+```
+Survival_Analysis_2026/
+├── README.md              # what the study is, how to reproduce
+├── Survival_Analysis_2026.Rproj
+├── data/                  # or a synthetic version if the real data is restricted
+├── R/prepare_data.R
+├── lecture/  practical/
+└── renv.lock              # exact package versions
+```
+
+Keep raw data read-only and do all recoding in script; use `renv::init()` so
+package versions are recorded; make paths project-relative with `here()`. If
+patient-level data cannot be shared, publish the code with a synthetic or
+aggregated dataset and say where the real data may be requested. Tag a release
+and archive it (for example on Zenodo) for a citable DOI.
+
+Where a dataset has been edited — as this one has — the repository must carry the
+edit rules in code and the reasons in prose. A reader who cannot reconstruct what
+was changed cannot reproduce anything.
+
+*No repository has been created for this teaching note.*
+
+# Session information
+
+```{r}
+#| label: session
+pkgs <- c("survival", "ggsurvfit", "gtsummary", "broom", "dplyr")
+cat(R.version.string,
+    paste("Platform:", R.version$platform),
+    paste(sprintf("%s %s", pkgs,
+                  sapply(pkgs, \(p) as.character(packageVersion(p)))),
+          collapse = ", "),
+    sep = "\n")
+```
+
+# References
+
+::: {#refs}
+:::

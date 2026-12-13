@@ -1,0 +1,22 @@
+# Copyrighted textbook - never publish
+*.pdf
+# Root-level scratch / working files
+/_tmp_*.R
+/contents.txt
+/Instructions.md
+/IMPLEMENTATION_PLAN.md
+/multivariable_cox.md
+/univariable_cox.html
+# Duplicate of data/stroke_data_cooked_kim.xlsx
+/stroke_data_cooked_kim.xlsx
+# R / Quarto artefacts
+.Rproj.user/
+.Rhistory
+.RData
+.quarto/
+*_files/
+# Not needed on GitHub (kept locally only)
+/CLAUDE.md
+/Survival_Analysis_2026.Rproj
+/R/book_refs.md
+/results/

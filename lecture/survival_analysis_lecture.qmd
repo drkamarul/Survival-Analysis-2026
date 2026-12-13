@@ -1,0 +1,1720 @@
+---
+title: "Survival Analysis for Health and Medicine"
+subtitle: "Lecture Note"
+author: "Prof. Dr. Kamarul Imran Musa"
+date: today
+format:
+  html:
+    theme: cosmo
+    highlight-style: github
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    number-sections: true
+    embed-resources: true
+    fig-width: 7
+    fig-height: 4.5
+    fig-align: center
+    tbl-cap-location: top
+    code-fold: false
+    echo: false
+    warning: false
+    message: false
+bibliography: references.bib
+link-citations: true
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+Sys.setlocale("LC_ALL", "C.UTF-8")
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(survival)
+  library(ggsurvfit)
+  library(broom)
+  library(knitr)
+  library(here)
+  library(patchwork)
+})
+
+source(here::here("R", "prepare_data.R"))
+stroke <- prepare_stroke()
+res    <- readRDS(here::here("results", "analysis_objects.rds"))
+
+theme_set(theme_minimal(base_size = 11) +
+            theme(panel.grid.minor = element_blank(),
+                  plot.title = element_text(face = "bold", size = 11)))
+
+fmt  <- function(x, d = 3) formatC(x, format = "f", digits = d)
+fmtp <- function(p) ifelse(p < 0.001, "<0.001", formatC(p, format = "f", digits = 3))
+ci   <- function(l, u, d = 2) sprintf("%s to %s", fmt(l, d), fmt(u, d))
+```
+
+# Objective
+
+::: {.callout-note appearance="minimal"}
+*To be completed.*
+:::
+
+<br>
+
+# Introduction
+
+## Why a special set of methods?
+
+A great deal of health research asks not simply **whether** an event happens but
+**how long it takes to happen**. How long does a patient survive after admission
+for a stroke? How long until a treated tuberculosis patient relapses? How many
+months of exclusive breastfeeding does a mother achieve before she stops? How
+long does a nurse stay in the profession before resigning? Each of these
+questions has an outcome with two inseparable parts: an event, and the time at
+which it occurred. Methods that handle this pair together are called
+**survival analysis**, **time-to-event analysis**, or in engineering,
+**reliability analysis**.
+
+At first sight it is tempting to sidestep the problem. We could ignore time and
+analyse a simple binary outcome — died within the study or not — using logistic
+regression. Or we could ignore the event indicator and analyse the observed
+follow-up time using linear regression. Both shortcuts throw away information,
+and the second is worse than that: it is wrong. The reason is **censoring**.
+
+## Censoring: the defining feature
+
+An observation is **censored** when we know something about a patient's survival
+time, but not its exact value [@hosmer2008, p. 6]. The most common form in
+clinical and public health research is **right censoring**: observation begins
+at a defined starting point and ends before the event of interest is seen. A
+patient may still be alive when the study closes, may move away, or may simply
+be lost to follow-up. For such a patient we know only that the true survival
+time *exceeds* the time we observed.
+
+We cannot define a censored observation until we have carefully defined an
+*uncensored* one [@hosmer2008, p. 6]: two points must be unambiguous, when the
+clock starts ($t = 0$) and when it stops. Here the clock starts on the day of
+admission for stroke and stops at death. Confusion in applied work usually comes
+not from the censoring itself but from a woolly definition of these two points.
+
+Several other incomplete-observation mechanisms exist, and it is worth being
+able to name them:
+
+- **Left truncation (delayed entry)** — the zero point is clearly defined but the
+  patient does not come under observation until later. Studying survival only
+  among those discharged alive from hospital is an example: patients are at risk
+  from admission, but we begin watching them when they "leave the front door"
+  [@hosmer2008, p. 7].
+- **Left censoring** — the event has already happened when observation begins.
+  If we start counting at seven days post-admission, patients who died in the
+  first week are left censored [@hosmer2008, p. 8].
+- **Interval censoring** — follow-up is not continuous. If patients are reviewed
+  every three months, an event reported at the twelve-month visit is only known
+  to lie between nine and twelve months [@hosmer2008, p. 9].
+- **Right truncation** — the whole study population has already experienced the
+  event, because being in the sampling frame required it [@hosmer2008, p. 8].
+
+Everything in this note assumes **right censoring only**, by far the most
+commonly encountered mechanism.
+
+A second assumption rides along with censoring and is easy to forget:
+**non-informative** or **independent** censoring. The patients censored at any
+time must be representative, in terms of their risk, of those still under
+observation. If patients leave the study *because* they are deteriorating, the
+censoring carries information about the outcome, and every estimator in this
+note is biased. No statistical test can rescue a study from informative
+censoring; only design and careful follow-up can.
+
+## The cohort used throughout
+
+```{r}
+#| label: cohort-numbers
+n_tot   <- res$n
+n_ev    <- res$events
+n_cens  <- res$censored
+pm      <- res$person_mth
+rate    <- res$rate100
+```
+
+All illustrations in this note come from a hospital-based stroke cohort of
+`r n_tot` patients admitted with a stroke and followed for death from any cause.
+Time is measured in months from admission (`dur_month`), and the event indicator
+is `status`, coded 1 for death and 0 for censored. There were **`r n_ev` deaths
+(`r fmt(100*n_ev/n_tot, 1)`%)** and `r n_cens` censored observations, over
+`r fmt(pm, 0)` person-months of follow-up — a crude mortality rate of
+`r fmt(rate, 2)` deaths per 100 person-months. The median follow-up time,
+estimated by reversing the roles of event and censoring, was
+`r fmt(res$median_fu, 1)` months.
+
+The covariates are age, sex, ethnicity, marital status, six comorbidities
+(diabetes, hypertension, chronic kidney disease, atrial fibrillation, heart
+failure or ischaemic heart disease, and abnormal lipid profile), smoking, and two
+measures of stroke severity: the reduction in the Glasgow Coma Scale
+(`gcs_reduct`) and a five-band NIH Stroke Scale score (`nihss`).
+
+::: {.callout-warning}
+## A note on the distribution of GCS reduction
+
+One feature of `gcs_reduct` is worth stating before any modelling.
+**`r sum(stroke$gcs_reduct == 0)` of `r n_tot` patients (`r fmt(100*mean(stroke$gcs_reduct == 0), 0)`%)
+have a value of exactly 0**, and the remaining values run from 1 to
+`r max(stroke$gcs_reduct)`. The covariate therefore behaves like a mostly-zero
+measure with a right tail rather than a smoothly distributed continuous
+variable. That has two practical consequences that recur later: the quartile
+method for checking scale cannot separate four groups, and the covariate's
+effect is estimated almost entirely from the minority of patients who have any
+reduction at all.
+
+Two coding decisions are also stated here for transparency. Ethnicity has been
+**collapsed into two categories, A and B**, because the smallest original
+category contained five patients and no deaths, which makes its coefficient
+inestimable. NIHSS is treated as a **five-level factor** with band 1 as the
+reference.
+:::
+
+<br>
+
+# Non-parametric survival analysis
+
+## The survival function
+
+Let $T$ be the random variable "time to the event". The **survival function**
+
+$$S(t) = \Pr(T > t)$$
+
+is the probability that a patient is still event-free beyond time $t$. It starts
+at 1 when $t = 0$, never increases, and is the quantity most clinicians find
+natural: *what proportion of my patients are still alive at one year?*
+
+The complementary quantity, and the one that regression will eventually model,
+is the **hazard function**
+
+$$h(t) = \lim_{\delta \to 0} \frac{\Pr(t \le T < t + \delta \mid T \ge t)}{\delta},$$
+
+the instantaneous rate of the event at time $t$ **among those who have survived
+to $t$**. Note the conditioning: the hazard is a rate within a shrinking risk
+set, not a probability. The two functions carry the same information, since
+$S(t) = \exp\{-H(t)\}$, where $H(t) = \int_0^t h(u)\,du$ is the
+**cumulative hazard** [@hosmer2008, p. 59].
+
+"Non-parametric" means we impose no shape on $S(t)$ at all — no exponential, no
+Weibull, no smooth curve of any kind. The data draw the function.
+
+## The Kaplan–Meier estimator
+
+The **Kaplan–Meier** or **product-limit** estimator [@kaplan1958] is the default
+in every statistical package. Its logic is simple and worth stating in words
+before symbols. Divide the follow-up into the intervals defined by the *observed*
+event times. At each event time, estimate the conditional probability of
+surviving that instant, given that you have survived up to it, as
+$(n - d)/n$ where $n$ is the number still at risk and $d$ the number of events.
+Then multiply these conditional probabilities together. Formally
+[@hosmer2008, Eq. 2.1, p. 22]:
+
+$$\hat{S}(t) = \prod_{t_{(i)} \le t} \frac{n_i - d_i}{n_i}$$
+
+where $t_{(1)} \le t_{(2)} \le \dots$ are the ordered event times, $n_i$ is the
+number at risk just before $t_{(i)}$, and $d_i$ the number of events at
+$t_{(i)}$.
+
+Two properties follow from this construction. **Censored patients contribute**:
+they are counted in $n_i$ for as long as they are under observation and then
+leave the risk set without producing a drop in the curve — nothing is discarded.
+And the estimator is a **step function**, flat between event times and dropping
+only when an event occurs.
+
+@tbl-lifetable shows the calculation for the stroke cohort in the layout the
+book uses for its Table 2.3 [@hosmer2008, p. 23] — the first six and the last
+three rows of a table that has one row per distinct observed time.
+
+```{r}
+#| label: tbl-lifetable
+#| tbl-cap: "Partial calculations for the Kaplan–Meier estimate. n = number at risk, d = deaths, c = censored, (n−d)/n = conditional survival probability, S = estimated survival function."
+res$life_table |>
+  mutate(cond = fmt(cond, 4), S = fmt(S, 4)) |>
+  kable(col.names = c("Interval (months)", "n", "d", "c", "(n−d)/n", "S(t)"),
+        align = "lrrrrr")
+```
+
+Reading the first row: all `r n_tot` patients were at risk at the start; at the
+first observed death time 7 patients died and none were censored, so the
+conditional survival probability is
+`r fmt(res$life_table$cond[1], 4)` = (950 − 7)/950, and since the estimate was 1.0
+before that instant, $\hat{S}$ becomes `r fmt(res$life_table$S[1], 4)`. Each
+subsequent row multiplies the running estimate by the new conditional
+probability.
+
+```{r}
+#| label: fig-km-overall
+#| fig-cap: "Kaplan–Meier estimate of overall survival after admission for stroke, with 95% confidence band and numbers at risk."
+survfit2(Surv(dur_month, status) ~ 1, data = stroke) |>
+  ggsurvfit(linewidth = 0.9) +
+  add_confidence_interval() +
+  add_risktable(risktable_stats = "n.risk") +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  scale_x_continuous(breaks = seq(0, 54, 6)) +
+  labs(x = "Months since admission", y = "Estimated survival probability")
+```
+
+@fig-km-overall shows the estimated survival function. Survival falls steeply in
+the first weeks — the early hazard of acute stroke — and then declines much more
+slowly. Estimated survival was `r fmt(res$km_all_times$surv[1], 3)`
+(95% CI `r ci(res$km_all_times$lower[1], res$km_all_times$upper[1], 3)`) at
+6 months, `r fmt(res$km_all_times$surv[2], 3)` at 12 months, and
+`r fmt(res$km_all_times$surv[4], 3)` at 36 months.
+
+**The median survival time is not estimable here.** The curve never drops to
+0.5: at the longest observed time the estimate is still
+`r fmt(min(res$km_all$surv), 3)`. This is not a defect of the analysis. When
+more than half the cohort is still event-free at the end of follow-up, the median
+does not exist within the observed data, and the honest report is "not reached".
+Quoting a median obtained by extrapolation would be an invention. A useful
+alternative summary is the **restricted mean survival time**, here
+`r fmt(res$km_all_tab["rmean"], 1)` months restricted to the observed
+follow-up period.
+
+## Comparing survival between groups
+
+@fig-km-groups compares the estimated survival functions across the NIHSS
+severity bands and by diabetes status.
+
+```{r}
+#| label: fig-km-groups
+#| fig-cap: "Kaplan–Meier estimates by NIHSS severity band (left) and by diabetes status (right)."
+#| fig-width: 9
+#| fig-height: 4
+p1 <- survfit2(Surv(dur_month, status) ~ nihss, data = stroke) |>
+  ggsurvfit(linewidth = 0.8) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  scale_x_continuous(breaks = seq(0, 54, 12)) +
+  labs(x = "Months since admission", y = "Survival probability",
+       title = "By NIHSS band") +
+  theme(legend.position = "bottom")
+
+p2 <- survfit2(Surv(dur_month, status) ~ dm, data = stroke) |>
+  ggsurvfit(linewidth = 0.8) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  scale_x_continuous(breaks = seq(0, 54, 12)) +
+  labs(x = "Months since admission", y = NULL, title = "By diabetes") +
+  theme(legend.position = "bottom")
+
+p1 + p2
+```
+
+To test whether such curves differ, we use a family of tests that all share one
+structure: at each event time, compare the **observed** number of events in a
+group with the number **expected** if the survival functions were identical, then
+accumulate these differences with a weight $w(t)$. The members of the family
+differ only in that weight:
+
+| Test | Weight $w(t)$ | Most sensitive to |
+|:--|:--|:--|
+| Log-rank | 1 | **Late** differences |
+| Wilcoxon (Gehan, Peto–Peto) | number at risk | **Early** differences |
+| Tarone–Ware | $\sqrt{\text{number at risk}}$ | A compromise |
+
+: Weighted tests for the equality of survival functions {#tbl-weights}
+
+Because the Wilcoxon weight is the size of the risk set, which is largest at the
+beginning, it is more likely to detect early separation; the log-rank weight of
+one treats all times alike and is more likely to detect late separation
+[@hosmer2008, p. 57]. Hosmer and colleagues recommend computing at least the
+log-rank and the Wilcoxon, reporting only the log-rank when they agree, and
+reporting more than one when they do not — because the disagreement itself tells
+the reader *where* on the time axis the curves differ.
+
+```{r}
+#| label: tbl-tests
+#| tbl-cap: "Tests for the equality of survival functions across groups defined by five covariates."
+res$tests |>
+  mutate(chisq = fmt(chisq, 2), p = fmtp(p)) |>
+  select(Variable = variable, Test = test, `Chi-square` = chisq, df, `p-value` = p) |>
+  kable(align = "llrrr")
+```
+
+In @tbl-tests the three tests agree closely for every covariate: overwhelming
+evidence of a difference across NIHSS bands, clear evidence for sex and
+diabetes, weaker evidence for abnormal lipid profile, and no significant
+difference by ethnicity. The consistency across weights suggests the curves are
+separated in a broadly proportional way throughout follow-up rather than
+crossing — a point we return to when we test the proportional hazards
+assumption.
+
+Two cautions about these tests are worth memorising. They assume censoring is
+independent of group [@hosmer2008, p. 58]. And they have **almost no power when
+survival curves cross**, because early and late differences cancel in the sum of
+observed-minus-expected [@hosmer2008, p. 59]. A significant test with no plot is
+uninterpretable; always look at the curves.
+
+## The Nelson–Aalen estimator
+
+An alternative route to the survival function starts from the cumulative hazard.
+The **Nelson–Aalen estimator** [@nelson1972; @aalen1978] is simply the running
+sum of the estimated conditional hazards [@hosmer2008, Eq. 2.32, p. 60]:
+
+$$\hat{H}(t) = \sum_{t_{(i)} \le t} \frac{d_i}{n_i},
+\qquad\text{giving}\qquad
+\tilde{S}(t) = e^{-\hat{H}(t)}.$$
+
+Compare this with Kaplan–Meier, which multiplies $(n_i - d_i)/n_i$. Since
+$d_i/n_i \le -\ln(1 - d_i/n_i)$, the Nelson–Aalen estimate of survival is
+**always greater than or equal to** the Kaplan–Meier estimate, and the two are
+practically identical whenever the risk sets are large relative to the number of
+events [@hosmer2008, p. 60]. In the stroke cohort the two agree to three decimal
+places over most of follow-up and differ by only
+`r fmt(max(abs(res$na_vs_km$s_na - res$na_vs_km$s_km)), 4)` at the largest time.
+
+The Nelson–Aalen estimator matters for two reasons beyond this near-equivalence.
+It is the natural object for plotting cumulative hazard, which is often easier to
+read than survival when events are rare, and it is the foundation of the
+estimator of the survival function used with the Cox model in the next section
+[@hosmer2008, p. 60].
+
+<br>
+
+# Regression models for survival data
+
+## What should we model?
+
+Kaplan–Meier curves and log-rank tests handle one categorical covariate at a
+time. They cannot adjust for confounding, cannot accommodate a continuous
+covariate without arbitrarily grouping it, and give no measure of effect size.
+For all of these we need regression. The question is what to put on the left-hand
+side.
+
+The answer is the **hazard function**. Of all the functions describing the
+distribution of survival time, the hazard "best and most directly captures the
+essence of the aging process" [@hosmer2008, p. 67]. Because a hazard is a rate,
+it must be strictly positive, so we build the model multiplicatively.
+
+## The semiparametric proportional hazards model
+
+Write the hazard for a patient with covariate vector $\mathbf{x}$ as the product
+of two pieces [@hosmer2008, Eq. 3.5, p. 69]:
+
+$$h(t, \mathbf{x}, \boldsymbol{\beta}) = h_0(t)\, r(\mathbf{x}, \boldsymbol{\beta}).$$
+
+Here $h_0(t)$ describes how risk changes **with time** and $r(\cdot)$ describes
+how risk changes **with the patient's characteristics**. When
+$r(\mathbf{x} = \mathbf{0}, \boldsymbol{\beta}) = 1$, $h_0(t)$ is called the
+**baseline hazard function** — the hazard for a patient with all covariates at
+zero. It plays the role that the intercept plays in ordinary regression.
+
+The decisive step is to take the ratio of two patients' hazards
+[@hosmer2008, Eq. 3.6, p. 70]:
+
+$$\mathrm{HR}(t, \mathbf{x}_1, \mathbf{x}_0)
+= \frac{h_0(t)\,r(\mathbf{x}_1, \boldsymbol{\beta})}{h_0(t)\,r(\mathbf{x}_0, \boldsymbol{\beta})}
+= \frac{r(\mathbf{x}_1, \boldsymbol{\beta})}{r(\mathbf{x}_0, \boldsymbol{\beta})}.$$
+
+**The baseline hazard cancels.** If the ratio is what we care about — and in
+epidemiology it usually is — then the shape of $h_0(t)$ is of little importance.
+This is what makes the model **semiparametric**: fully parametric in the
+covariates, entirely unspecified in time.
+
+Cox [-@cox1972] proposed $r(\mathbf{x}, \boldsymbol{\beta}) = \exp(\mathbf{x}'\boldsymbol{\beta})$,
+giving the model that carries his name [@hosmer2008, Eq. 3.7, p. 70]:
+
+$$h(t, \mathbf{x}, \boldsymbol{\beta}) = h_0(t)\, e^{\mathbf{x}'\boldsymbol{\beta}},
+\qquad
+\mathrm{HR} = e^{(\mathbf{x}_1 - \mathbf{x}_0)'\boldsymbol{\beta}}.$$
+
+The name **proportional hazards** refers to the fact that the hazards of any two
+patients are multiplicatively related: their ratio is **constant over survival
+time**. That is an assumption, not a fact, and Section 9 is devoted to checking
+it.
+
+The corresponding survival function is [@hosmer2008, Eq. 3.13, p. 72]
+
+$$S(t, \mathbf{x}, \boldsymbol{\beta}) = \left[S_0(t)\right]^{\exp(\mathbf{x}'\boldsymbol{\beta})},$$
+
+where $S_0(t)$ is the baseline survival function. Because $S_0(t)$ lies between
+0 and 1, a positive linear predictor raises the exponent and pushes survival
+**down**; a negative one pushes it up.
+
+## Estimation: the partial likelihood
+
+Because $h_0(t)$ is left unspecified, ordinary maximum likelihood is unavailable.
+Cox's solution was the **partial likelihood**: at each observed event time, ask
+only *which* member of the risk set failed, given that exactly one failure
+occurred. Every term is a ratio of the failing patient's $e^{\mathbf{x}'\boldsymbol{\beta}}$
+to the sum over everyone still at risk, and $h_0(t)$ cancels in each term. The
+censored observations never contribute a term of their own but do enter the risk
+sets of earlier event times — which is precisely how censored information is used.
+
+Three tests are available for the coefficients, and it is worth knowing all
+three because software reports them side by side.
+
+- The **partial likelihood ratio test** compares $-2$ times the log partial
+  likelihood of the fitted model with that of the null model. Given $G$ and the
+  fitted log partial likelihood $L_p(\hat{\boldsymbol{\beta}})$, the null value
+  follows as $L_p(\mathbf{0}) = L_p(\hat{\boldsymbol{\beta}}) - G/2$
+  [@hosmer2008, p. 78]. This is the **preferred** test when the three disagree.
+- The **Wald statistic** [@hosmer2008, Eq. 3.29, p. 79] is
+  $$z = \frac{\hat{\beta}}{\widehat{\mathrm{SE}}(\hat{\beta})},$$
+  compared with the standard normal (some packages report $z^2$ against
+  $\chi^2_1$).
+- The **score test** requires no estimate of $\hat{\beta}$ at all, which makes it
+  attractive inside variable-selection algorithms [@hosmer2008, p. 80].
+
+The Wald-based confidence interval for a coefficient is
+$\hat{\beta} \pm z_{1-\alpha/2}\,\widehat{\mathrm{SE}}(\hat{\beta})$
+[@hosmer2008, p. 80]; exponentiating both endpoints gives the interval for the
+hazard ratio. This asymmetry is worth pointing out to students: the interval is
+symmetric on the log-hazard scale and asymmetric on the hazard-ratio scale, which
+is why one should never form it as $\mathrm{HR} \pm 1.96 \times \mathrm{SE}$.
+
+## Recovering the survival function
+
+Having estimated $\boldsymbol{\beta}$, the baseline survival function is
+estimated as a product of conditional baseline survival probabilities
+[@hosmer2008, Eq. 3.40, p. 88], with the two available solutions — iterative and
+Breslow's approximation — reducing exactly to the Kaplan–Meier and Nelson–Aalen
+estimators respectively when $\boldsymbol{\beta} = \mathbf{0}$
+[@hosmer2008, p. 89]. The estimated **baseline hazard** at each event time is
+$\hat{h}_0(t_{(i)}) = 1 - \hat{\alpha}_{0i}$, and the **cumulative** baseline
+hazard is $\hat{H}_0(t) = -\ln[\hat{S}_0(t)]$. In practice the point-wise
+baseline hazard is very noisy and the cumulative version is what one plots
+[@hosmer2008, p. 89].
+
+<br>
+
+# Simple proportional hazards regression model
+
+A simple, or univariable, Cox model contains a single covariate. Fitting one per
+covariate is the first analytical step in any survival analysis
+[@hosmer2008, p. 133] and serves two purposes: it describes the crude
+association, and it screens candidates for the multivariable model.
+
+## Screening all covariates
+
+@tbl-univ-screen lists the partial likelihood ratio test for each of the 13
+candidate covariates, sorted by significance. Following the convention adopted
+in this analysis, covariates with $p < 0.20$ are flagged as candidates.
+
+```{r}
+#| label: tbl-univ-screen
+#| tbl-cap: "Simple (univariable) Cox models: partial likelihood ratio test for each covariate. Covariates flagged at p < 0.20 enter the multivariable pool."
+res$simple_screen |>
+  mutate(Label = unname(covars_labels[variable]),
+         chi = fmt(lrt_chisq, 2), p = fmtp(lrt_p),
+         flag = if_else(flag_020, "**Yes**", "No")) |>
+  select(Covariate = Label, `Chi-square` = chi, df = lrt_df,
+         `p-value` = p, `Flagged (p<0.20)` = flag) |>
+  kable(align = "lrrrl")
+```
+
+Twelve of the thirteen covariates are flagged; only marital status is not. This
+is unsurprising in a cohort of this size — with `r n_ev` deaths there is ample
+power to detect modest crude associations — and it is a reminder that a
+screening threshold of 0.20 is deliberately permissive. Its purpose is to avoid
+discarding a variable that is weakly associated on its own but is an important
+confounder in a multivariable model [@mickey1989; @hosmer2008, p. 134].
+
+@tbl-univ-full gives the estimated coefficients themselves.
+
+```{r}
+#| label: tbl-univ-full
+#| tbl-cap: "Estimated coefficients, standard errors, Wald statistics and hazard ratios from simple Cox models."
+res$simple |>
+  mutate(b = fmt(estimate, 3), se = fmt(std.error, 4), z = fmt(statistic, 2),
+         p = fmtp(p.value), HR = fmt(hr, 2),
+         CI = ci(hr_lcl, hr_ucl, 2)) |>
+  select(Term = term, `β (log HR)` = b, `SE` = se, `z` = z,
+         `p (Wald)` = p, `HR` = HR, `95% CI for HR` = CI) |>
+  kable(align = "lrrrrrr")
+```
+
+## Interpreting a categorical covariate
+
+Take **diabetes**, coded No/Yes with No as the reference. The log-hazard function
+for the Cox model is [@hosmer2008, Eq. 4.1, p. 93]
+
+$$g(t, x, \beta) = \ln[h_0(t)] + x\beta,$$
+
+so the difference in log hazards between a patient with diabetes and one without,
+everything else being equal, is [@hosmer2008, Eq. 4.2, p. 93]
+
+$$g(t, 1, \beta) - g(t, 0, \beta) = (1 - 0)\beta = \beta.$$
+
+The baseline hazard appears in both terms and cancels; note also that the
+difference does not depend on $t$. **That time-independence is the proportional
+hazards assumption**, stated in one line.
+
+```{r}
+#| label: dm-numbers
+dmrow <- res$simple |> filter(term == "dmYes")
+```
+
+For diabetes, $\hat{\beta} = `r fmt(dmrow$estimate, 3)`$ with standard error
+`r fmt(dmrow$std.error, 4)`. Exponentiating [@hosmer2008, Eq. 4.4, p. 94] gives
+$\widehat{\mathrm{HR}} = e^{`r fmt(dmrow$estimate, 3)`} = `r fmt(dmrow$hr, 2)`$.
+
+The two interpretations, which students should be able to give without hesitation:
+
+> **On the log-hazard scale.** Having diabetes increases the log hazard of death
+> by `r fmt(dmrow$estimate, 3)` units compared with not having diabetes. The 95%
+> confidence interval for this change,
+> $`r fmt(dmrow$estimate, 3)` \pm 1.96 \times `r fmt(dmrow$std.error, 4)`$,
+> is `r ci(dmrow$conf.low, dmrow$conf.high, 3)`. It excludes zero, so the change
+> is statistically significant at the 5% level.
+>
+> **On the hazard-ratio scale.** Patients with diabetes are dying at
+> `r fmt(dmrow$hr, 2)` times the rate of patients without diabetes, throughout
+> the study period. Equivalently, the death rate is
+> `r fmt(100*(dmrow$hr - 1), 0)`% higher. Ratios as low as
+> `r fmt(dmrow$hr_lcl, 2)` and as high as `r fmt(dmrow$hr_ucl, 2)` are consistent
+> with these data at the 95% level of confidence — that is, an increase of as
+> little as `r fmt(100*(dmrow$hr_lcl - 1), 0)`% or as much as
+> `r fmt(100*(dmrow$hr_ucl - 1), 0)`%.
+
+Three points of language deserve emphasis. "Throughout the study period" is not
+decoration; it is the proportional hazards assumption being asserted. Expressing
+the effect as a percentage change over the null value of 1 is often more
+meaningful to clinical colleagues than the ratio itself [@hosmer2008, p. 97].
+And the hazard ratio is a ratio of **rates** — the survival analogue of the odds
+ratio, but not the same quantity.
+
+## Interpreting a continuous covariate
+
+Two things must be settled before a continuous covariate can be interpreted
+[@hosmer2008, p. 106]. First, is the covariate on the correct **scale** — is the
+log hazard really linear in it? Methods for checking are in Section 7; for now we
+assume linearity. Second, what is a **clinically meaningful unit of change**? A
+one-year change in age is rarely of clinical interest.
+
+For a change of $c$ units, the change in log hazard is
+[@hosmer2008, Eq. 4.8, p. 106]
+
+$$g(t, x+c, \beta) - g(t, x, \beta) = c\beta,
+\qquad
+\widehat{\mathrm{HR}}(c) = e^{c\hat{\beta}},$$
+
+with confidence limits $\exp\{c\hat{\beta} \pm z_{1-\alpha/2}\,c\,\widehat{\mathrm{SE}}(\hat{\beta})\}$
+[@hosmer2008, Eq. 4.10, p. 106].
+
+```{r}
+#| label: age-numbers
+agerow <- res$simple |> filter(term == "age")
+c5 <- 5
+hr5 <- exp(c5 * agerow$estimate)
+lo5 <- exp(c5 * agerow$estimate - 1.96 * c5 * agerow$std.error)
+up5 <- exp(c5 * agerow$estimate + 1.96 * c5 * agerow$std.error)
+```
+
+For **age**, $\hat{\beta} = `r fmt(agerow$estimate, 4)`$ per year
+(SE `r fmt(agerow$std.error, 5)`), giving a per-year hazard ratio of
+`r fmt(agerow$hr, 3)`. A five-year change is more useful:
+
+> **On the log-hazard scale.** Each additional five years of age increases the
+> log hazard of death by $5 \times `r fmt(agerow$estimate, 4)` = `r fmt(5*agerow$estimate, 3)`$,
+> with 95% confidence interval
+> `r ci(5*agerow$conf.low, 5*agerow$conf.high, 3)`.
+>
+> **On the hazard-ratio scale.** The death rate increases by
+> `r fmt(100*(hr5-1), 0)`% for every five-year increase in age
+> ($\widehat{\mathrm{HR}} = `r fmt(hr5, 2)`$, 95% CI `r ci(lo5, up5, 2)`).
+
+The final clause of the book's interpretation is easy to skip and important:
+this increase **is independent of the age at which it is calculated**
+[@hosmer2008, p. 107]. Going from 40 to 45 carries the same estimated hazard
+ratio as going from 80 to 85. That is a direct consequence of assuming linearity
+in the log hazard, and it is exactly the assumption Section 7 will test.
+
+A practical convention follows: for a continuous covariate, always report the
+hazard ratio for the clinically interesting unit of change, and state that unit
+in the table heading or a footnote [@hosmer2008, p. 107].
+
+<br>
+
+# Development of the multiple proportional hazards model
+
+## Why adjust?
+
+The primary reason for multivariable regression is to adjust for imbalances in
+the observed data before drawing inferences — analysis of covariance to
+statisticians, **control of confounding** to epidemiologists
+[@hosmer2008, p. 108]. A crude hazard ratio for diabetes compares diabetic with
+non-diabetic patients *as they actually are*, older and more hypertensive; the
+adjusted one attempts to isolate the diabetes contribution.
+
+## Two strategies for choosing covariates
+
+**Purposeful selection** [@hosmer2008, pp. 133–136] is entirely analyst-driven
+and proceeds in seven steps:
+
+1. Fit a **simple model for every covariate** and select those with $p < 0.20$,
+   together with any variable of established clinical importance. The
+   deliberately liberal threshold, following @mickey1989, protects potential
+   confounders from being screened out.
+2. Fit the **initial multivariable model** with these candidates, and use Wald
+   $p$-values to identify covariates that might be dropped — cautiously, one or a
+   few at a time.
+3. After each removal, check whether the coefficients of the **remaining**
+   covariates have changed. A change of about **20%** or more marks the removed
+   variable as an important confounder, and it should be put back **even if it is
+   not statistically significant**.
+4. Add back, one at a time, every covariate excluded at step 1, to confirm that
+   it is neither significant nor a confounder. The result is the
+   **preliminary main effects model**.
+5. Examine the **scale of the continuous covariates** in the log hazard.
+6. Consider **interactions**, each tested by the partial likelihood ratio test,
+   keeping only those significant at conventional levels — and always keeping
+   both main effects of any retained interaction.
+7. Assess the model: proportional hazards, influential subjects, goodness-of-fit.
+
+**Backward elimination** is the algorithmic alternative. All candidates enter,
+and at each step the least significant is removed, until every remaining term
+meets the retention criterion. It is fast, reproducible, and — crucially — it
+does **not** check the 20% change-in-coefficient criterion, so it can drop a
+genuine confounder that happens not to be significant.
+
+::: {.callout-important}
+## Which method produced the models in this note
+
+Both methods have been described because students should be able to explain
+either. The analysis reported below used **backward elimination**: a starting
+pool of covariates with univariable $p < 0.20$, then removal of the term with
+the largest likelihood-ratio $p$-value at each step, stopping when all remaining
+$p < 0.05$. Purposeful selection was **not** used to build these models. The
+consequence is that no formal confounding check was applied during elimination,
+and any covariate dropped here could still be a confounder by the 20% criterion.
+:::
+
+A rough guide to how many covariates a dataset can support is
+**one covariate per ten events** [@hosmer2008, p. 136]. With `r n_ev` deaths,
+models with up to roughly 27 coefficients are not at risk of overfitting, so
+sample size is not a binding constraint here.
+
+## The scale of a continuous covariate
+
+Step 5 is, in Hosmer's words, "an important but, unfortunately in practice,
+often ignored modeling step" [@hosmer2008, p. 136]. Three methods, from simple to
+complex:
+
+**Quartile design variables.** Replace the covariate with indicator variables for
+its quartiles and plot the estimated coefficients against the interval midpoints,
+fixing the first at zero. If the log hazard is linear, the plotted points should
+lie roughly on a straight line. The method needs no special software, but with
+only four points it is not powerful [@hosmer2008, p. 136].
+
+**Martingale residuals.** A smooth of the martingale residuals from a null model
+against the covariate estimates its functional form directly.
+
+**Fractional polynomials** [@royston1994; @sauerbrei1999]. The covariate is
+replaced by one or two terms of the form $x^p$ with $p$ chosen from
+$\{-2, -1, -0.5, 0, 0.5, 1, 2, 3\}$ (with $x^0 = \ln x$), and the best-fitting
+combination is selected by likelihood ratio tests.
+
+```{r}
+#| label: fig-scale
+#| fig-cap: "Assessing the scale of the continuous covariates. Left: quartile design-variable coefficients against interval midpoints. Right: smoothed martingale residuals from the null model against each covariate."
+#| fig-width: 9
+#| fig-height: 3.6
+p1 <- res$quartile_check |>
+  ggplot(aes(midpoint, coef, group = variable)) +
+  geom_line(colour = "grey40") + geom_point(size = 2) +
+  facet_wrap(~ variable, scales = "free_x") +
+  labs(x = "Interval midpoint", y = "Estimated coefficient",
+       title = "Quartile design-variable method")
+
+p2 <- res$mart_null |>
+  pivot_longer(c(age, gcs_reduct)) |>
+  ggplot(aes(value, mart)) +
+  geom_point(alpha = 0.15, size = 0.7) +
+  geom_smooth(method = "loess", se = FALSE, formula = y ~ x, colour = "steelblue") +
+  facet_wrap(~ name, scales = "free_x") +
+  labs(x = NULL, y = "Martingale residual", title = "Null-model martingale residuals")
+
+p1 / p2
+```
+
+For **age**, the quartile coefficients rise steadily
+(`r paste(fmt(res$quartile_check$coef[1:4], 2), collapse = ", ")`) and the
+martingale smooth is close to straight: a linear term is defensible.
+
+For **`gcs_reduct`**, the quartile method cannot be carried out properly:
+because `r fmt(100*mean(stroke$gcs_reduct == 0), 0)`% of values are zero, the
+quartiles collapse into only **two** distinct groups. The martingale smooth is
+the more informative check here, and it is close to linear over the range where
+the data are dense.
+
+A fractional polynomial search settles the question. Applied to the full
+covariate set it selects the **first power of both age and GCS reduction** —
+that is, both enter linearly — with an AIC of `r fmt(res$fp_vs_c$aic[2], 1)`
+against `r fmt(res$fp_vs_c$aic[1], 1)` for the model that assumes linearity. A
+difference of `r fmt(res$fp_vs_c$aic[1] - res$fp_vs_c$aic[2], 1)` AIC units is
+negligible.
+
+::: {.callout-tip}
+The data support treating both continuous covariates as **linear in the log
+hazard**. This is not a simplification adopted for convenience; it is what the
+fractional polynomial procedure chose when it was free to select any power.
+Everything that follows therefore rests on a scale assumption that has been
+checked rather than assumed.
+:::
+
+<br>
+
+
+# The main-effects multiple proportional hazards model
+
+## Three candidate models
+
+The cohort contains two measures of stroke severity. They overlap conceptually,
+so three models were built, differing only in which severity measure was forced
+to remain:
+
+- **Model A** — GCS reduction forced in, NIHSS excluded.
+- **Model B** — NIHSS forced in, GCS reduction excluded.
+- **Model C** — both forced in.
+
+In each case the starting pool was the covariates with univariable $p < 0.20$,
+and backward elimination proceeded as described above. @tbl-elim shows what was
+removed and when.
+
+```{r}
+#| label: tbl-elim
+#| tbl-cap: "Backward elimination path for the three candidate models. Terms are listed in the order they were removed, with the likelihood-ratio p-value at the moment of removal."
+bind_rows(res$ba$path, res$bb$path, res$bc$path) |>
+  mutate(p_at_removal = fmt(p_at_removal, 3)) |>
+  select(Model = model, `Removed` = removed, `p at removal` = p_at_removal) |>
+  kable(align = "llr")
+```
+
+```{r}
+#| label: tbl-modelcomp
+#| tbl-cap: "Comparison of the three candidate main-effects models."
+res$model_compare |>
+  mutate(loglik = fmt(loglik, 1), aic = fmt(aic, 1), bic = fmt(bic, 1),
+         concordance = fmt(concordance, 3)) |>
+  select(Model = model, Terms = terms, `Coefficients` = n_coef,
+         `Log partial likelihood` = loglik, AIC = aic, BIC = bic,
+         `Concordance` = concordance) |>
+  kable(align = "llrrrrr")
+```
+
+## Which model, and why
+
+**Model C is the better model**, for three reasons students should be able to
+defend.
+
+1. **It fits best on every information criterion.** AIC
+   `r fmt(res$model_compare$aic[3], 1)` against
+   `r fmt(res$model_compare$aic[2], 1)` for B and
+   `r fmt(res$model_compare$aic[1], 1)` for A; BIC likewise favours C, which
+   matters because BIC penalises complexity more heavily and C is not the
+   simplest model.
+2. **It discriminates best**, with concordance
+   `r fmt(res$model_compare$concordance[3], 3)` against
+   `r fmt(res$model_compare$concordance[2], 3)` and
+   `r fmt(res$model_compare$concordance[1], 3)`.
+3. **Both severity measures survive when fitted together**, so they are not
+   redundant. NIHSS is an ordinal clinical severity band recorded at
+   presentation; GCS reduction measures depth of impaired consciousness. Each
+   carries information the other does not, and only Model C uses both.
+
+Note that the elimination paths differ between the three models. Heart failure or
+ischaemic heart disease is retained in B and C but not in A; chronic kidney
+disease is retained only in A; sex leaves every model. This is worth pausing on.
+"Which covariates matter" is a statement about a particular model, not a
+statement about the disease.
+
+```{r}
+#| label: tbl-modelc
+#| tbl-cap: "Model C: estimated coefficients, standard errors, Wald statistics, two-tailed p-values and 95% confidence intervals. n = 950, 272 events."
+res$tidy_c |>
+  mutate(b = fmt(estimate, 3), se = fmt(std.error, 4), z = fmt(wald_z, 2),
+         p = fmtp(p.value), HR = fmt(hr, 2), CI = ci(hr_lcl, hr_ucl, 2)) |>
+  select(Term = term, `β (log HR)` = b, SE = se, z = z, `p > |z|` = p,
+         HR = HR, `95% CI for HR` = CI) |>
+  kable(align = "lrrrrrr")
+```
+
+## Interpreting the main-effects model
+
+```{r}
+#| label: c-numbers
+cg  <- res$tidy_c |> filter(term == "gcs_reduct")
+ca  <- res$tidy_c |> filter(term == "age")
+cd  <- res$tidy_c |> filter(term == "dmYes")
+cl  <- res$tidy_c |> filter(term == "lipidYes")
+cn5 <- res$tidy_c |> filter(term == "nihss5")
+sr  <- res$simple |> filter(term == "dmYes")
+```
+
+Each estimate in @tbl-modelc is the effect of that covariate **holding the others
+constant**:
+
+- **Age.** For every ten-year increase, the death rate is multiplied by
+  $e^{10 \times `r fmt(ca$estimate, 4)`} = `r fmt(exp(10*ca$estimate), 2)`$ — an
+  increase of `r fmt(100*(exp(10*ca$estimate)-1), 0)`%, adjusted for severity,
+  diabetes, lipid profile, heart disease and ethnicity.
+- **GCS reduction.** Each additional unit multiplies the death rate by
+  `r fmt(cg$hr, 2)` (95% CI `r ci(cg$hr_lcl, cg$hr_ucl, 2)`).
+- **Diabetes.** Patients with diabetes die at `r fmt(cd$hr, 2)` times the rate of
+  those without (95% CI `r ci(cd$hr_lcl, cd$hr_ucl, 2)`). The crude estimate was
+  `r fmt(sr$hr, 2)`, so adjustment moved the estimate slightly **upward**: the
+  other covariates were together masking part of the diabetes effect.
+- **NIHSS band 5 versus band 1.** $\widehat{\mathrm{HR}} = `r fmt(cn5$hr, 2)`$
+  (95% CI `r ci(cn5$hr_lcl, cn5$hr_ucl, 2)`), with a monotone gradient across
+  bands 3, 4 and 5.
+
+::: {.callout-note}
+## An estimate that should make you uncomfortable
+
+Abnormal lipid profile carries $\widehat{\mathrm{HR}} = `r fmt(cl$hr, 2)`$
+(95% CI `r ci(cl$hr_lcl, cl$hr_ucl, 2)`) — a **`r fmt(100*(1-cl$hr), 0)`% lower**
+death rate in patients recorded as having an abnormal lipid profile. Taken at
+face value this says dyslipidaemia protects against death after stroke, which is
+not clinically credible. The likelier explanations are confounding by indication
+(patients with a recorded lipid abnormality are those who were investigated,
+survived long enough to be investigated, and were started on statins), or a
+recording convention in which "abnormal" was entered only for patients well
+enough to be worked up. This estimate is reported because it is what the model
+produced; it is **not** endorsed, and it illustrates why a statistically
+significant adjusted hazard ratio is not by itself evidence of a causal effect.
+:::
+
+## The covariate-adjusted survival function
+
+Estimated coefficients combined with the baseline survival function give the
+**covariate-adjusted survival function** [@hosmer2008, Eq. 4.23, p. 121]:
+
+$$\hat{S}(t, \mathbf{x}, \hat{\boldsymbol{\beta}})
+= \left[\hat{S}_0(t)\right]^{\exp(\mathbf{x}'\hat{\boldsymbol{\beta}})}.$$
+
+To draw a curve for a particular kind of patient, evaluate this expression at
+their covariate values [@hosmer2008, Eq. 4.25, p. 122]. For the covariates not
+being displayed one chooses a set of "typical" values — for a continuous
+covariate, the mean or median [@hosmer2008, p. 124].
+
+```{r}
+#| label: fig-adjusted
+#| fig-cap: "Covariate-adjusted survival by NIHSS band, from the preferred model, holding age at its mean, GCS reduction at its median, and the remaining covariates at their reference levels."
+sf1 <- res$adj_surv_nihss
+tibble(time = sf1$time, as_tibble(sf1$surv)) |>
+  pivot_longer(-time, names_to = "k", values_to = "s") |>
+  mutate(NIHSS = factor(as.integer(str_remove(k, "V")), levels = 1:5)) |>
+  ggplot(aes(time, s, colour = NIHSS)) +
+  geom_step(linewidth = 0.8) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(x = "Months since admission", y = "Adjusted survival probability") +
+  theme(legend.position = "bottom")
+```
+
+These are **not** Kaplan–Meier curves computed within subgroups. They are
+model-based predictions, and their shapes are constrained: because the model
+assumes proportional hazards, the curves cannot cross, and each is a fixed power
+of the same baseline curve [@hosmer2008, p. 122]. A subgroup Kaplan–Meier
+estimate uses only the data in that subgroup and assumes nothing. When the two
+disagree markedly, it is the model that is being questioned.
+
+When a continuous covariate is centred at its mean, $x = a - \bar{a}$, the
+baseline survival function becomes the survival function for a patient of
+**average** age rather than for the impossible patient of age zero
+[@hosmer2008, p. 72]. Centring changes no hazard ratio and no $p$-value; it
+changes only what $\hat{S}_0(t)$ means, and it makes that quantity worth
+plotting.
+
+<br>
+
+# The multiple proportional hazards model with interaction
+
+## What an interaction claims
+
+An interaction, or **effect modification**, claims that the effect of one
+covariate depends on the value of another. The hazard ratio for the first is then
+no longer a single number but a **function** of the second. The consequence is
+non-negotiable: **once an interaction is in the model, neither main-effect
+coefficient can be interpreted on its own.**
+
+It is worth being precise about what the coefficients then mean, because this is
+where most misreadings begin. Write the model for a continuous covariate $x$, a
+binary covariate $z$ coded 0/1, and everything else $\boldsymbol{\beta}'\mathbf{w}$:
+
+$$g(x, z, \mathbf{w}) = \beta_1 x + \beta_2 z + \beta_3 (x \times z) + \boldsymbol{\beta}'\mathbf{w}.$$
+
+Then:
+
+- $\beta_1$ is the change in log hazard per unit of $x$ **among patients with
+  $z = 0$ only** — not "on average", not "overall".
+- $\beta_2$ is the difference in log hazard between $z = 1$ and $z = 0$
+  **at $x = 0$ only**. If $x = 0$ is not a meaningful value, $\beta_2$ is not a
+  meaningful quantity, and its $p$-value answers a question nobody asked.
+- $\beta_3$ is the **difference between the two slopes**: how much steeper the
+  effect of $x$ is when $z = 1$ than when $z = 0$. This is the coefficient whose
+  significance decides whether the interaction stays.
+
+An interaction is symmetric. The same three coefficients can be read as "the
+effect of $x$ differs by $z$" or as "the effect of $z$ changes with $x$". Both
+readings describe the same fitted surface, and which one to present depends
+entirely on which is more useful clinically.
+
+Hosmer's rules are that interactions be tested by the partial likelihood ratio
+test, that both main effects of a retained interaction stay in the model even if
+a main-effect Wald test becomes non-significant, and that a non-significant
+interaction be dropped, because keeping it needlessly inflates standard errors
+[@hosmer2008, p. 135].
+
+## Screening
+
+All two-way interactions between a continuous and a categorical covariate in
+Model C were tested by partial likelihood ratio test.
+
+```{r}
+#| label: tbl-int
+#| tbl-cap: "Partial likelihood ratio tests for all continuous-by-categorical two-way interactions in Model C."
+res$int_screen |>
+  mutate(chi = fmt(lrt_chisq, 2), p = fmt(p_lrt, 3), aic = fmt(aic, 1)) |>
+  select(Interaction = interaction, Type = type, df, `Chi-square` = chi,
+         `p (LRT)` = p, AIC = aic) |>
+  kable(align = "llrrrr")
+```
+
+```{r}
+#| label: int-numbers
+i1 <- res$int_screen |> filter(interaction == "gcs_reduct:hf_ihd")
+i2 <- res$int_screen |> filter(interaction == "gcs_reduct:nihss")
+pf <- res$tidy_pref
+pg <- pf |> filter(term == "gcs_reduct")
+ph <- pf |> filter(term == "hf_ihdYes")
+pi_ <- pf |> filter(term == "gcs_reduct:hf_ihdYes")
+pa <- pf |> filter(term == "age")
+pd <- pf |> filter(term == "dmYes")
+pn5 <- pf |> filter(term == "nihss5")
+```
+
+Two interactions reach the 5% level. **GCS reduction × heart failure/IHD** is the
+stronger of the two ($\chi^2 = `r fmt(i1$lrt_chisq, 2)`$ on 1 df,
+$p = `r fmt(i1$p_lrt, 3)`$, AIC `r fmt(i1$aic, 1)`); GCS reduction × NIHSS is
+weaker and costs four degrees of freedom
+($p = `r fmt(i2$p_lrt, 3)`$, AIC `r fmt(i2$aic, 1)`).
+
+**The preferred model is Model C plus GCS reduction × heart failure/IHD.** It has
+the best fit of anything considered, and it is a **continuous-by-binary**
+interaction, which is the form that can be interpreted completely — one extra
+coefficient, two slopes, and a hazard ratio that can be traced across the whole
+range of the continuous covariate. In keeping with the analysis plan, exactly one
+interaction term is carried forward.
+
+```{r}
+#| label: tbl-final
+#| tbl-cap: "The preferred model: Model C plus the GCS-reduction by heart-failure/IHD interaction. All 950 observations are included."
+res$tidy_pref |>
+  mutate(b = fmt(estimate, 3), se = fmt(std.error, 4), z = fmt(statistic, 2),
+         p = fmtp(p.value), HR = fmt(hr, 2), CI = ci(hr_lcl, hr_ucl, 2)) |>
+  select(Term = term, `β (log HR)` = b, SE = se, z = z, `p > |z|` = p,
+         HR = HR, `95% CI for HR` = CI) |>
+  kable(align = "lrrrrrr")
+```
+
+Concordance is `r fmt(res$pref_concordance[1], 3)`, and the likelihood ratio test
+against the null model gives
+$\chi^2 = `r fmt(res$pref_tests$logtest["test"], 1)`$ on
+`r res$pref_tests$logtest["df"]` degrees of freedom,
+$p < 0.001$.
+
+::: {.callout-important}
+## All observations are retained in this model
+
+The preferred model is fitted to **all `r res$n` patients**. Section 10 shows
+that `r res$n_flagged` of them are highly influential by a formal criterion, and
+that removing them changes several coefficients substantially. They have
+nevertheless been **kept**. Nothing about these patients is impossible or
+internally contradictory; they are simply unusual, and unusual patients carry
+information. Deleting observations because they are influential, rather than
+because they are wrong, is a way of manufacturing a model that fits — and
+Section 10 shows precisely what damage it does here.
+:::
+
+## Interpreting the interaction: the three-step method
+
+The method never fails, and it is worth memorising [@hosmer2008, pp. 198–199].
+**Write down the log-hazard function; take the difference of interest; only then
+exponentiate.** Do not try to read hazard ratios directly off a table of
+coefficients.
+
+Let $x$ be GCS reduction, $z$ the indicator for heart failure/IHD, and
+$\boldsymbol{\beta}'\mathbf{w}$ the contribution of age, NIHSS, diabetes, lipid
+profile and ethnicity:
+
+$$g(x, z, \mathbf{w}) = \beta_x x + \beta_z z + \beta_{xz}(x \times z) + \boldsymbol{\beta}'\mathbf{w}.$$
+
+The fitted values are $\hat\beta_x = `r fmt(pg$estimate, 3)`$,
+$\hat\beta_z = `r fmt(ph$estimate, 3)`$ and
+$\hat\beta_{xz} = `r fmt(pi_$estimate, 3)`$.
+
+### Reading one: the effect of GCS reduction, within each heart-disease group
+
+For a one-unit increase in $x$, holding everything else fixed:
+
+$$g(x+1, z, \mathbf{w}) - g(x, z, \mathbf{w}) = \beta_x + \beta_{xz} z.$$
+
+So the log hazard change is $\hat\beta_x$ for patients **without** heart
+disease and $\hat\beta_x + \hat\beta_{xz}$ for patients **with** it. The standard
+error of that sum needs the **full covariance matrix**
+[@hosmer2008, Eq. 6.29, p. 198]:
+
+$$\widehat{\mathrm{SE}}(\hat\beta_x + \hat\beta_{xz})
+= \sqrt{\widehat{\mathrm{Var}}(\hat\beta_x) + \widehat{\mathrm{Var}}(\hat\beta_{xz})
++ 2\,\widehat{\mathrm{Cov}}(\hat\beta_x, \hat\beta_{xz})}.$$
+
+**The covariance term is the step most often omitted**, and omitting it gives a
+standard error that is simply wrong.
+
+```{r}
+#| label: tbl-slopes
+#| tbl-cap: "Effect of a one-unit increase in GCS reduction, within each heart-failure/IHD group. Standard errors use the full covariance matrix."
+res$slopes |>
+  mutate(b = fmt(log_hr, 4), se = fmt(se, 4), HR = fmt(hr, 2),
+         CI = ci(lcl, ucl, 2)) |>
+  select(`Heart failure / IHD` = hf_ihd, `β (log HR)` = b, SE = se,
+         `HR per unit GCS reduction` = HR, `95% CI` = CI) |>
+  kable(align = "lrrrr")
+```
+
+> Among patients **without** heart failure or ischaemic heart disease, each
+> one-unit increase in GCS reduction raises the log hazard by
+> `r fmt(res$slopes$log_hr[1], 3)`, so the death rate is multiplied by
+> `r fmt(res$slopes$hr[1], 2)`
+> (95% CI `r ci(res$slopes$lcl[1], res$slopes$ucl[1], 2)`) — a
+> `r fmt(100*(res$slopes$hr[1]-1), 0)`% increase per unit.
+> Among patients **with** heart disease the same one-unit increase raises the log
+> hazard by `r fmt(res$slopes$log_hr[2], 3)`, multiplying the death rate by
+> `r fmt(res$slopes$hr[2], 2)`
+> (95% CI `r ci(res$slopes$lcl[2], res$slopes$ucl[2], 2)`) — a
+> `r fmt(100*(res$slopes$hr[2]-1), 0)`% increase per unit.
+
+Deepening impairment of consciousness is therefore substantially more dangerous
+in patients who already have heart disease. That is the clinical content of the
+interaction, in one sentence.
+
+### Reading two: the effect of heart disease, at each level of GCS reduction
+
+The symmetric reading is often the more useful one. Fixing $x$ and comparing
+$z = 1$ with $z = 0$:
+
+$$g(x, 1, \mathbf{w}) - g(x, 0, \mathbf{w}) = \beta_z + \beta_{xz}\,x,$$
+
+a log hazard ratio that is a **straight line in $x$**. Its standard error at a
+given $x$ is [@hosmer2008, Eq. 6.29, p. 198]
+
+$$\widehat{\mathrm{SE}} = \sqrt{\widehat{\mathrm{Var}}(\hat\beta_z)
++ x^2\,\widehat{\mathrm{Var}}(\hat\beta_{xz})
++ 2x\,\widehat{\mathrm{Cov}}(\hat\beta_z, \hat\beta_{xz})}.$$
+
+Note the $x^2$ and the $2x$: the standard error is itself a function of $x$, and
+it is smallest near the mean of $x$ and grows towards the extremes. That is why
+the confidence band in @fig-int-hr is narrow in the middle and flares outwards.
+
+```{r}
+#| label: tbl-hr-at
+#| tbl-cap: "Hazard ratio for heart failure/IHD versus none, at stated values of GCS reduction — the layout of the book's Table 6.7."
+res$hr_hf_at |>
+  mutate(b = fmt(log_hr, 3), se = fmt(se, 3), HR = fmt(hr, 2),
+         CI = ci(lcl, ucl, 2), p = fmtp(p)) |>
+  select(`GCS reduction` = gcs, `β (log HR)` = b, SE = se,
+         `HR for heart disease` = HR, `95% CI` = CI, `p-value` = p) |>
+  kable(align = "rrrrrr")
+```
+
+> At a GCS reduction of **0** — that is, in fully alert patients — heart disease
+> carries $\widehat{\mathrm{HR}} = `r fmt(res$hr_hf_at$hr[1], 2)`$
+> (95% CI `r ci(res$hr_hf_at$lcl[1], res$hr_hf_at$ucl[1], 2)`,
+> $p = `r fmt(res$hr_hf_at$p[1], 2)`$). The interval includes 1: **among alert
+> patients, heart disease has no detectable effect on survival.**
+>
+> At a GCS reduction of **4**, the same comparison gives
+> $\widehat{\mathrm{HR}} = `r fmt(res$hr_hf_at$hr[5], 2)`$
+> (95% CI `r ci(res$hr_hf_at$lcl[5], res$hr_hf_at$ucl[5], 2)`,
+> $p `r fmtp(res$hr_hf_at$p[5])`$) — patients with heart disease are dying at
+> about twice the rate.
+>
+> At a GCS reduction of **10** it is
+> $\widehat{\mathrm{HR}} = `r fmt(res$hr_hf_at$hr[8], 2)`$
+> (95% CI `r ci(res$hr_hf_at$lcl[8], res$hr_hf_at$ucl[8], 2)`), roughly a
+> five-fold higher death rate.
+
+This is exactly why the main-effect coefficient for heart disease
+($\hat\beta_z = `r fmt(ph$estimate, 3)`$, $p = `r fmt(ph$p.value, 2)`$) must not
+be reported as "heart disease is not significant". It is the effect at
+$x = 0$ **only**. Read across the whole range of GCS reduction, heart disease is
+strongly and significantly associated with death for the great majority of
+patients.
+
+### Seeing it
+
+```{r}
+#| label: fig-int-loghaz
+#| fig-cap: "Log hazard contributed by GCS reduction and heart disease, with all other covariates held fixed. Two straight lines whose separation grows with GCS reduction — that separation is the interaction."
+res$loghaz_curve |>
+  ggplot(aes(gcs, log_hazard, colour = hf_ihd)) +
+  geom_line(linewidth = 0.9) +
+  scale_colour_manual(values = c(No = "grey40", Yes = "firebrick"),
+                      name = "Heart failure / IHD") +
+  labs(x = "GCS reduction", y = "Contribution to the log hazard") +
+  theme(legend.position = "bottom")
+```
+
+@fig-int-loghaz is the picture worth carrying away. Without an interaction the
+two lines would be **parallel**, separated everywhere by $\beta_z$. The
+interaction makes them **diverge**: the line for patients with heart disease is
+steeper by $\beta_{xz}$ per unit. The vertical gap between the lines at any value
+of $x$ is the log hazard ratio for heart disease at that value — which is
+precisely what @tbl-hr-at tabulates.
+
+The two lines would cross at
+$x = -\hat\beta_z / \hat\beta_{xz} = `r fmt(res$hf_crossover, 2)`$, which lies
+outside the observed range of GCS reduction (0 to `r max(stroke$gcs_reduct)`).
+Within the data, heart disease is therefore never protective — it is neutral at
+the very bottom of the range and increasingly harmful above it.
+
+```{r}
+#| label: fig-int-hr
+#| fig-cap: "Hazard ratio for heart failure/IHD versus none, across the observed range of GCS reduction, with a 95% confidence band. The band is narrowest where the data are densest."
+res$hr_hf_curve |>
+  ggplot(aes(gcs, hr)) +
+  geom_ribbon(aes(ymin = lcl, ymax = ucl), fill = "firebrick", alpha = 0.15) +
+  geom_line(colour = "firebrick", linewidth = 0.9) +
+  geom_hline(yintercept = 1, linetype = 2, colour = "grey40") +
+  scale_y_log10(breaks = c(0.5, 1, 2, 4, 8, 16)) +
+  labs(x = "GCS reduction", y = "Hazard ratio for heart failure / IHD (log scale)")
+```
+
+On the log scale in @fig-int-hr the point estimate is a straight line, because
+the log hazard ratio is linear in $x$ by construction. The band crosses 1 only
+at the very left of the range, which is the graphical version of the statement
+that the effect of heart disease is undetectable in alert patients and clear in
+everyone else.
+
+```{r}
+#| label: fig-int-surv
+#| fig-cap: "Covariate-adjusted survival at three values of GCS reduction, by heart-failure/IHD status, with the other covariates at typical values. Non-parallel separation is the interaction expressed on the survival scale."
+sfi <- res$adj_surv_int
+tibble(time = sfi$time, as_tibble(sfi$surv)) |>
+  pivot_longer(-time, names_to = "k", values_to = "s") |>
+  mutate(idx = as.integer(str_remove(k, "V")),
+         gcs = res$nd_int$gcs_reduct[idx],
+         hf  = res$nd_int$hf_ihd[idx],
+         GCS = factor(paste("GCS reduction =", gcs),
+                      levels = paste("GCS reduction =", c(0, 4, 8)))) |>
+  ggplot(aes(time, s, colour = hf)) +
+  geom_step(linewidth = 0.8) +
+  facet_wrap(~ GCS) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  scale_colour_manual(values = c(No = "grey40", Yes = "firebrick"),
+                      name = "Heart failure / IHD") +
+  labs(x = "Months since admission", y = "Adjusted survival probability") +
+  theme(legend.position = "bottom")
+```
+
+@fig-int-surv makes the same point where clinicians actually look. At a GCS
+reduction of 0 the two curves nearly coincide; by a reduction of 8 they are far
+apart. Without the interaction term the gap between the pair of curves would be
+identical in all three panels.
+
+## Interpreting the rest of the preferred model
+
+The covariates **not** involved in the interaction keep their ordinary
+interpretation, and the presence of an interaction elsewhere in the model does
+not change how they are read.
+
+**A continuous covariate — age.** $\hat\beta = `r fmt(pa$estimate, 4)`$ per year
+(SE `r fmt(pa$std.error, 5)`). For a clinically meaningful ten-year change
+[@hosmer2008, Eq. 4.9, p. 106]:
+
+> The change in log hazard is $10 \times `r fmt(pa$estimate, 4)` = `r fmt(10*pa$estimate, 3)`$,
+> giving $\widehat{\mathrm{HR}} = e^{`r fmt(10*pa$estimate, 3)`} = `r fmt(exp(10*pa$estimate), 2)`$
+> (95% CI `r ci(exp(10*pa$conf.low), exp(10*pa$conf.high), 2)`). The death rate
+> rises by `r fmt(100*(exp(10*pa$estimate)-1), 0)`% for every additional ten years
+> of age, adjusted for stroke severity, diabetes, lipid profile, heart disease and
+> ethnicity — and because the log hazard is linear in age, this holds equally
+> whether the patient is 40 or 80.
+
+**A categorical covariate — diabetes.** $\hat\beta = `r fmt(pd$estimate, 3)`$
+(SE `r fmt(pd$std.error, 4)`):
+
+> Having diabetes raises the log hazard by `r fmt(pd$estimate, 3)`, giving
+> $\widehat{\mathrm{HR}} = `r fmt(pd$hr, 2)`$
+> (95% CI `r ci(pd$hr_lcl, pd$hr_ucl, 2)`). Adjusted for everything else in the
+> model, patients with diabetes die at `r fmt(pd$hr, 2)` times the rate of
+> patients without — a `r fmt(100*(pd$hr-1), 0)`% higher death rate throughout
+> the study period, and the data are consistent with an increase as small as
+> `r fmt(100*(pd$hr_lcl-1), 0)`% or as large as `r fmt(100*(pd$hr_ucl-1), 0)`%.
+
+**The interaction term itself.** $\hat\beta_{xz} = `r fmt(pi_$estimate, 3)`$
+(SE `r fmt(pi_$std.error, 4)`, $p = `r fmt(pi_$p.value, 3)`$):
+
+> Exponentiating an interaction coefficient gives a **ratio of hazard ratios**,
+> not a hazard ratio: $e^{`r fmt(pi_$estimate, 3)`} = `r fmt(pi_$hr, 2)`$ means
+> that the per-unit effect of GCS reduction is `r fmt(pi_$hr, 2)` times larger in
+> patients with heart disease than in patients without. Equivalently, the
+> per-unit hazard ratio rises from `r fmt(res$slopes$hr[1], 2)` to
+> `r fmt(res$slopes$hr[2], 2)` when heart disease is present. The coefficient is
+> significant ($p = `r fmt(pi_$p.value, 3)`$), so the two slopes differ by more
+> than sampling variation would explain, and the interaction is retained.
+
+<br>
+
+# The risk score
+
+## What it is
+
+Every patient in a fitted proportional hazards model has a single number
+summarising their covariates:
+
+$$\text{risk score} = \mathbf{x}_i'\hat{\boldsymbol{\beta}}
+= \hat\beta_1 x_{i1} + \hat\beta_2 x_{i2} + \dots + \hat\beta_p x_{ip}.$$
+
+This is the **linear predictor** of the model, and it is what the Cox model
+actually estimates. Everything else follows from it: the hazard for patient $i$
+is $h_0(t)\,e^{\mathbf{x}_i'\hat{\boldsymbol{\beta}}}$, and the survival function
+is $\hat{S}_0(t)$ raised to the power $e^{\mathbf{x}_i'\hat{\boldsymbol{\beta}}}$.
+In clinical writing the same quantity is often called the **prognostic index**.
+
+Three properties matter for interpretation, and the first is the one most often
+missed.
+
+**It is relative, not absolute.** The Cox model has no intercept — the baseline
+hazard absorbs it — so a risk score has no meaning on its own. A score of 1.5
+does not correspond to any probability of dying. Only **differences** between
+scores mean anything, and the difference between two patients is exactly the log
+hazard ratio between them:
+
+$$\ln\left[\frac{h(t, \mathbf{x}_1)}{h(t, \mathbf{x}_2)}\right]
+= \mathbf{x}_1'\boldsymbol{\beta} - \mathbf{x}_2'\boldsymbol{\beta}.$$
+
+Two patients whose scores differ by 1 have a hazard ratio of $e^1 = 2.72$,
+whatever their absolute scores are. Software usually reports the score **centred**
+at the covariate means, so that a score of 0 describes an average patient and
+negative scores describe below-average risk. Centring shifts every score by the
+same constant and therefore changes no comparison at all.
+
+**It does not depend on time.** Because the baseline hazard cancels, a patient's
+risk score is a single number for the whole of follow-up. That is the
+proportional hazards assumption restated once more: a patient's *relative* risk
+is fixed even though their *absolute* hazard rises and falls.
+
+**It collapses many covariates into one dimension.** That is its usefulness and
+its limitation. Two patients with identical scores are treated by the model as
+having identical prognosis, even if one is young with a severe stroke and the
+other elderly with a mild one.
+
+## The risk score in this cohort
+
+```{r}
+#| label: fig-riskscore
+#| fig-cap: "Distribution of the risk score under the preferred model. Dashed lines mark the quartile boundaries."
+res$risk_score |>
+  ggplot(aes(lp)) +
+  geom_histogram(bins = 40, fill = "steelblue", colour = "white") +
+  geom_vline(xintercept = res$risk_quartile_cuts[2:4], linetype = 2,
+             colour = "grey30") +
+  labs(x = "Risk score (linear predictor, centred)", y = "Patients")
+```
+
+The scores run from `r fmt(res$risk_summary["Min."], 2)` to
+`r fmt(res$risk_summary["Max."], 2)`, with a median of
+`r fmt(res$risk_summary["Median"], 2)`. That range of
+`r fmt(res$risk_summary["Max."] - res$risk_summary["Min."], 2)` on the log scale
+means the highest-risk patient in this cohort is dying at
+$e^{`r fmt(res$risk_summary["Max."] - res$risk_summary["Min."], 2)`} \approx `r fmt(exp(res$risk_summary["Max."] - res$risk_summary["Min."]), 0)`$
+times the rate of the lowest-risk patient — a useful single sentence for
+conveying how much prognostic spread a model has captured.
+
+## What the risk score is used for
+
+**Grouping patients.** Cutting the score at its quartiles gives four risk strata,
+and plotting the covariate-adjusted survival function for a representative
+patient from each shows the model's prognostic separation on the scale
+clinicians read.
+
+```{r}
+#| label: fig-risk-quartiles
+#| fig-cap: "Covariate-adjusted survival for a representative patient from each risk-score quartile."
+sfq <- res$adj_surv_risk
+tibble(time = sfq$time, as_tibble(sfq$surv)) |>
+  pivot_longer(-time, names_to = "k", values_to = "s") |>
+  mutate(Quartile = factor(as.integer(str_remove(k, "V")),
+                           labels = c("Q1 (lowest risk)", "Q2", "Q3",
+                                      "Q4 (highest risk)"))) |>
+  ggplot(aes(time, s, colour = Quartile)) +
+  geom_step(linewidth = 0.8) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(x = "Months since admission", y = "Adjusted survival probability") +
+  theme(legend.position = "bottom")
+```
+
+**Testing goodness-of-fit.** The Grønnesby–Borgan test, described in Section 10,
+is built entirely on the risk score: patients are grouped by it, and observed
+deaths are compared with model-expected deaths within each group
+[@gronnesby1996]. A model that ranks risk badly fails this test.
+
+**Choosing "typical" patients for figures.** When a model contains an
+interaction, there is no obvious average patient at which to draw adjusted
+survival curves: setting each covariate to its own mean can produce a
+combination that occurs in nobody. The **modified risk score**
+[@hosmer2008, p. 203] solves this. Compute the risk score for every patient,
+**subtract the contribution of the covariates being displayed**, and take the
+median of what remains:
+
+$$\text{rm}_i = \mathbf{x}_i'\hat{\boldsymbol{\beta}}
+- \hat\beta_x x_i - \hat\beta_z z_i - \hat\beta_{xz}(x_i z_i).$$
+
+That median then stands in for "everything else at a typical value", and the
+displayed covariates are set to whatever the figure requires. For the preferred
+model, removing the GCS-reduction and heart-disease terms leaves a modified risk
+score with median `r fmt(res$mod_risk_median, 3)`.
+
+::: {.callout-warning}
+A risk score built and evaluated on the same data is **optimistic**. Its apparent
+separation is partly a description of this sample rather than a property of the
+model. Reporting a risk score as a clinical tool requires validation on data that
+played no part in fitting it, and correction for optimism if it does not.
+:::
+
+<br>
+
+# Assessment of the proportional hazards regression model
+
+Model-based inference is only as good as the model. Assessment has three distinct
+aims [@hosmer2008, p. 184]:
+
+1. examining and testing the **proportional hazards assumption**;
+2. evaluating subject-specific diagnostics measuring **leverage and influence**;
+3. computing summary measures of **goodness-of-fit**.
+
+## The residuals
+
+Five residuals are used, and they answer different questions.
+
+| Residual | Defined for | Equation | Used for |
+|:--|:--|:--|:--|
+| Schoenfeld | Event times only | 6.3 | Building block for PH tests |
+| Scaled Schoenfeld | Event times only | 6.5 | **Testing proportional hazards** |
+| Martingale | All subjects | 6.8 | Functional form; poorly fitted subjects |
+| Cox–Snell | All subjects | 6.9 | Overall fit |
+| Score / scaled score | All subjects | 6.14 / 6.18 | **Leverage / influence** |
+
+: The residuals of the proportional hazards model {#tbl-residuals}
+
+The **Schoenfeld residual** for subject $i$ on covariate $k$
+[@hosmer2008, Eq. 6.3, p. 171] is
+
+$$\hat{r}_{ik} = c_i\left(x_{ik} - \hat{\bar{x}}_{wk}\right),$$
+
+the difference between the covariate value of the patient who failed and the
+risk-set weighted mean of that covariate at the time of failure. It is zero for
+every censored subject — software sets it to missing — so only the `r n_ev`
+patients who died contribute information about fit. Grambsch and Therneau
+[-@grambsch1994] showed that **scaling** these residuals by the estimated
+covariance matrix produces a far more powerful diagnostic
+[@hosmer2008, Eq. 6.5, p. 173].
+
+The **martingale residual** [@hosmer2008, Eq. 6.9, p. 174] is
+
+$$\hat{M}_i = c_i - \hat{H}(t_i, \mathbf{x}_i, \hat{\boldsymbol{\beta}}),$$
+
+which reads "observed minus expected". Its maximum is 1 and it has no lower
+bound, so it is markedly skewed; a large positive value marks a patient who died
+much sooner than the model expected. The **Cox–Snell residual** is
+$c_i - \hat{M}_i$; if the model is correct these behave like a censored sample
+from an exponential distribution with parameter 1 [@hosmer2008, p. 175].
+
+The **score residuals** [@hosmer2008, Eq. 6.14, p. 176] carry the leverage
+property familiar from linear regression: the further a covariate value from the
+risk-set mean, the larger the residual. Scaled by the covariance matrix of the
+coefficients they become the **scaled score residuals**
+[@hosmer2008, Eq. 6.18, p. 177], measuring **influence** on individual
+coefficients — the Cox analogue of DFBETA.
+
+## Testing the proportional hazards assumption
+
+The log-hazard function of the model is [@hosmer2008, Eq. 6.19, p. 177]
+
+$$\ln[h(t, \mathbf{x}, \boldsymbol{\beta})] = \ln[h_0(t)] + \mathbf{x}'\boldsymbol{\beta}.$$
+
+Plotting this over time for two patients gives two curves whose vertical distance
+is $\boldsymbol{\beta}'(\mathbf{x}_1 - \mathbf{x}_0)$ at **every** point in time,
+no matter how complicated $h_0(t)$ is. Assessing proportional hazards is
+therefore an examination of whether the two curves stay equidistant.
+
+Grambsch and Therneau [-@grambsch1994] allow the coefficient to vary with time,
+$\beta_j(t) = \beta_j + \gamma_j g_j(t)$, and show that the scaled Schoenfeld
+residuals for covariate $j$ have mean approximately $\gamma_j g_j(t)$ at time $t$
+[@hosmer2008, Eq. 6.21, p. 178]. Two consequences follow, and they are the whole
+practical toolkit: a **test** of $H_0: \gamma_j = 0$ for each covariate and
+globally, and a **plot** of the scaled Schoenfeld residuals against time whose
+smooth reveals the shape of any time-dependence.
+
+The choice of $g(t)$ matters. Common options are $\ln(t)$, $t$ itself, the
+Kaplan–Meier estimate $\hat{S}(t)$, and the **rank** of $t$
+[@hosmer2008, p. 179]. Simulations suggest $g(t) = \ln(t)$ has power at least as
+good as the alternatives [@quantin1996; @ngandu1997], but significance can vary
+with the choice, so Hosmer recommends trying several.
+
+```{r}
+#| label: tbl-zph
+#| tbl-cap: "Tests of the proportional hazards assumption based on scaled Schoenfeld residuals, under four transformations of time."
+res$zph_tab |>
+  mutate(cell = sprintf("%s (%s)", fmt(chisq, 2), fmtp(p))) |>
+  select(term, transform, cell) |>
+  pivot_wider(names_from = transform, values_from = cell) |>
+  rename(Term = term) |>
+  kable(align = "lrrrr")
+```
+
+```{r}
+#| label: fig-zph
+#| fig-cap: "Scaled Schoenfeld residuals against transformed time for GCS reduction, age and the interaction term, with a smooth. A horizontal smooth is consistent with proportional hazards."
+#| fig-width: 9
+#| fig-height: 3.4
+z <- res$zph$KM
+idx <- which(rownames(z$table) %in% c("gcs_reduct", "age", "gcs_reduct:hf_ihd"))
+par(mfrow = c(1, 3), mar = c(4, 4, 2, 1))
+for (i in idx) plot(z[i], resid = TRUE, se = TRUE, col = "steelblue", lwd = 2)
+par(mfrow = c(1, 1))
+```
+
+```{r}
+#| label: zph-numbers
+gkm  <- res$zph_tab |> filter(term == "GLOBAL", transform == "KM")
+glog <- res$zph_tab |> filter(term == "GLOBAL", transform == "log")
+grk  <- res$zph_tab |> filter(term == "GLOBAL", transform == "rank")
+gid  <- res$zph_tab |> filter(term == "GLOBAL", transform == "identity")
+zg   <- res$zph_tab |> filter(term == "gcs_reduct", transform == "KM")
+za   <- res$zph_tab |> filter(term == "age", transform == "KM")
+zn   <- res$zph_tab |> filter(term == "nihss", transform == "KM")
+```
+
+The verdict depends mildly on the transformation, which is exactly the situation
+Hosmer warns about. The global test is **not** significant with the
+Kaplan–Meier transform ($p = `r fmt(gkm$p, 3)`$), the rank transform
+($p = `r fmt(grk$p, 3)`$) or untransformed time ($p = `r fmt(gid$p, 3)`$), but is
+significant with $\ln(t)$ ($p = `r fmt(glog$p, 3)`$). Term by term, mild
+non-proportionality appears in GCS reduction
+($p = `r fmt(zg$p, 3)`$) and age ($p = `r fmt(za$p, 3)`$), while NIHSS
+($p = `r fmt(zn$p, 3)`$), diabetes, lipid profile, heart disease and — notably —
+the interaction term itself are all comfortably consistent with proportional
+hazards.
+
+The honest summary is that the assumption is **broadly acceptable with a
+reservation**. The reservation is clinically sensible: the prognostic weight of
+admission severity and of age is largest early and fades among patients who
+survive the acute phase, so a single constant hazard ratio for those two terms
+is an average across a period in which the true effect is not quite constant.
+Remedies — stratifying, fitting a time-varying coefficient, or splitting
+follow-up — belong to Chapter 7 of the reference text.
+
+## Influential and poorly fitted subjects
+
+Diagnostics identify subjects who (1) have an unusual configuration of
+covariates, (2) exert undue influence on the coefficient estimates, or (3) exert
+undue influence on the fit [@hosmer2008, p. 184]. These are three different
+things: an unusual patient is not necessarily influential, and an influential
+patient is not necessarily wrong.
+
+A single summary of a patient's influence on the **whole** coefficient vector is
+obtained by summing the squared scaled score residuals (DFBETAS) across
+coefficients — the Cox analogue of Cook's distance. There is no universal
+cut-off, so one must be declared. This note uses **mean + 3 standard
+deviations**, which flags `r res$n_flagged` of the `r res$n` patients
+(`r fmt(100*res$n_flagged/res$n, 1)`%) above a threshold of
+`r fmt(res$infl_cutoff, 3)`.
+
+```{r}
+#| label: fig-influence
+#| fig-cap: "Summary influence on the whole coefficient vector. Points above the dashed line (mean + 3 SD) are flagged."
+res$infl_all |>
+  mutate(idx = row_number(), flagged = ld > res$infl_cutoff) |>
+  ggplot(aes(idx, ld, colour = flagged)) +
+  geom_point(size = 0.9, alpha = 0.7) +
+  geom_hline(yintercept = res$infl_cutoff, linetype = 2) +
+  scale_colour_manual(values = c(`FALSE` = "grey55", `TRUE` = "firebrick"),
+                      guide = "none") +
+  labs(x = "Patient index", y = "Summary influence")
+```
+
+```{r}
+#| label: tbl-influential
+#| tbl-cap: "The flagged patients and their covariate values."
+res$infl_flagged |>
+  mutate(ld = fmt(ld, 3), dur_month = fmt(dur_month, 2),
+         status = if_else(status == 1, "Died", "Censored")) |>
+  select(ID = id, Influence = ld, Age = age, `GCS reduction` = gcs_reduct,
+         NIHSS = nihss, Diabetes = dm, `HF/IHD` = hf_ihd,
+         Months = dur_month, Outcome = status) |>
+  kable(align = "lrrrrllrl")
+```
+
+A pattern is immediately visible: `r sum(res$infl_flagged$nihss == "1")` of the
+`r res$n_flagged` flagged patients are in **NIHSS band 1**, the mildest severity
+band, and `r sum(res$infl_flagged$nihss == "1" & res$infl_flagged$status == 1)`
+of those `r sum(res$infl_flagged$nihss == "1")` **died**. The model, told that
+these are the least severe strokes, expects them to survive; when they do not,
+they exert considerable pull on the coefficients. They are not data errors. They are
+patients whose deaths the model cannot explain, which is a different and more
+interesting thing.
+
+## What happens if the influential patients are removed
+
+The right way to judge influence is to refit the model without the flagged
+patients and compare. @tbl-infl-compare does exactly that, adding a column for
+the **difference in the log hazard** between the two fits.
+
+```{r}
+#| label: tbl-infl-compare
+#| tbl-cap: "The preferred model fitted to all 950 observations, and to the 934 remaining after the 16 highly influential patients are removed. The difference column is the change in the log hazard (β without − β with)."
+res$infl_compare |>
+  mutate(b_all = fmt(b_all, 3), b_trim = fmt(b_trim, 3),
+         d = sprintf("%+.3f", diff_log_hazard),
+         pc = sprintf("%+.0f%%", pct_change),
+         hr_all = fmt(hr_all, 2), hr_trim = fmt(hr_trim, 2),
+         flag = if_else(flag_20pct, "**Yes**", "")) |>
+  select(Term = term, `β all` = b_all, `β without` = b_trim,
+         `Difference in log hazard` = d, `Change` = pc, `≥20%` = flag,
+         `HR all` = hr_all, `HR without` = hr_trim) |>
+  kable(align = "lrrrrlrr")
+```
+
+```{r}
+#| label: infl-numbers
+n2 <- res$infl_compare |> filter(term == "nihss2")
+n5 <- res$infl_compare |> filter(term == "nihss5")
+ia <- res$infl_compare |> filter(term == "age")
+ig <- res$infl_compare |> filter(term == "gcs_reduct")
+```
+
+The result is dramatic, and it is a lesson rather than a nuisance.
+
+**The NIHSS coefficients are wrecked.** The band 2 coefficient moves from
+`r fmt(n2$b_all, 3)` to `r fmt(n2$b_trim, 3)` — a change in the log hazard of
+`r sprintf("%+.3f", n2$diff_log_hazard)`, which flips the estimated hazard ratio
+from `r fmt(n2$hr_all, 2)` to `r fmt(n2$hr_trim, 2)`. Band 5 moves from
+`r fmt(n5$b_all, 3)` to `r fmt(n5$b_trim, 3)`, taking its hazard ratio from
+`r fmt(n5$hr_all, 2)` to `r fmt(n5$hr_trim, 2)`.
+
+The reason is simple once seen. NIHSS band 1 is the **reference category**, and
+almost every flagged patient is a band 1 death. Removing them removes a large
+share of the deaths in the reference group, so the estimated hazard in band 1
+collapses and every other band is inflated relative to it. Nothing has been
+learnt about stroke severity; an artefact has been created by deletion.
+
+**The covariates that are not tied to the reference category barely move.** Age
+changes by `r sprintf("%+.4f", ia$diff_log_hazard)` in the log hazard
+(`r sprintf("%+.0f%%", ia$pct_change)`), and GCS reduction by
+`r sprintf("%+.4f", ig$diff_log_hazard)`
+(`r sprintf("%+.0f%%", ig$pct_change)`); both are well within sampling variation.
+The interaction term does cross the 20% threshold, moving from
+`r fmt(res$infl_compare$b_all[res$infl_compare$term == "gcs_reduct:hf_ihdYes"], 3)`
+to `r fmt(res$infl_compare$b_trim[res$infl_compare$term == "gcs_reduct:hf_ihdYes"], 3)`,
+but it keeps its sign, its magnitude and its significance — the conclusion drawn
+from it is unchanged.
+
+::: {.callout-important}
+## Why all observations are kept
+
+@tbl-infl-compare is the argument for the decision announced in Section 8. The
+`r res$n_flagged` flagged patients are influential, but influence is not an error
+and deletion is not a repair:
+
+1. **Nothing about them is wrong.** Their covariate values are possible, their
+   follow-up is consistent, their outcomes are recorded. They are unusual, not
+   impossible.
+2. **Removing them does not stabilise the model — it destabilises it.** The
+   NIHSS estimates change by 75% to 790%, in a direction driven entirely by which
+   category happens to be the reference.
+3. **Deleting patients whose deaths the model cannot explain guarantees a model
+   that appears to fit.** The apparent improvement in fit after deletion is
+   circular, and the log partial likelihood of the two models is not even
+   comparable, because they are computed on different samples.
+
+The reported model therefore uses **all `r res$n` patients**. The influential
+cases are documented, not removed, and the reader can see exactly what deleting
+them would have done.
+:::
+
+Hosmer and colleagues put the general principle this way: if a model shows
+abnormal sensitivity to particular subjects, that is "a clear indication of
+fundamental problems in the model" and the right response is to return to the
+beginning of the modelling process [@hosmer2008, p. 191] — not to delete the
+subjects. Here the sensitivity is confined to the reference category of one
+factor, which points at the coding of NIHSS rather than at the patients.
+
+## Overall goodness-of-fit
+
+Grønnesby and Borgan [-@gronnesby1996] proposed the survival analogue of the
+Hosmer–Lemeshow test: rank patients by their **risk score**, divide them into $G$
+groups, and compare observed with model-expected events in each. May and Hosmer
+[-@may1998] showed that this is the score test for adding $G-1$ group indicators
+to the fitted model, which makes it computable in any package.
+
+```{r}
+#| label: gof-numbers
+gg <- res$gof
+```
+
+For the preferred model with $G = `r gg$groups`$ groups, the test gives
+$\chi^2 = `r fmt(gg$chisq, 2)`$ on `r gg$df` degrees of freedom,
+$p = `r fmt(gg$p, 3)`$. There is **no evidence of overall lack of fit**.
+Discrimination is good, with concordance
+`r fmt(res$pref_concordance[1], 3)` (SE `r fmt(res$pref_concordance[2], 3)`).
+
+```{r}
+#| label: fig-coxsnell
+#| fig-cap: "Cox–Snell residual check. If the model fits, the estimated cumulative hazard of the Cox–Snell residuals follows the 45-degree line."
+res$cs_curve |>
+  ggplot(aes(cs, cumhaz)) +
+  geom_step(linewidth = 0.8, colour = "steelblue") +
+  geom_abline(slope = 1, intercept = 0, linetype = 2) +
+  labs(x = "Cox–Snell residual", y = "Estimated cumulative hazard")
+```
+
+@fig-coxsnell tracks the 45-degree line closely over most of its range, drifting
+only in the sparse upper tail where few patients remain — the usual behaviour and
+not a sign of misfit.
+
+## Presenting the results
+
+Two conventions from the reference text are worth adopting as habits
+[@hosmer2008, pp. 196–197]. **Do not exponentiate anything until model checking
+is finished** — hazard ratios are summary statistics for a model you have decided
+to believe. And **present the full fitted model, not only the exposure of
+interest**: a table showing one hazard ratio with everything else in a footnote
+leaves the reader unable to judge the model-building process.
+
+A model with an interaction needs one further convention. A single hazard ratio
+for an interacting covariate does not exist, so the summary table must either
+omit those terms or replace them with a table of hazard ratios evaluated across
+the range of the modifier, as in @tbl-hr-at. Reporting $e^{\hat\beta_z}$ for a
+covariate involved in an interaction, without saying that it applies only at
+$x = 0$, is one of the commonest errors in the applied literature.
+
+## Summary of the assessment
+
+| Aspect | Finding | Verdict |
+|:--|:--|:--|
+| Proportional hazards, global | $p$ = `r fmt(gkm$p, 3)` (KM), `r fmt(glog$p, 3)` (log $t$) | Acceptable with a reservation |
+| Proportional hazards, by term | Mild in GCS reduction and age | NIHSS, diabetes, lipid, heart disease, interaction all fine |
+| Scale of continuous covariates | Fractional polynomials select linear for both | Confirmed |
+| Influence | `r res$n_flagged` patients flagged, mostly NIHSS band 1 deaths | Documented, all retained |
+| Effect of deleting them | NIHSS coefficients change 75–790% | Deletion rejected |
+| Overall goodness-of-fit | $p$ = `r fmt(gg$p, 3)` | Acceptable |
+| Discrimination | Concordance `r fmt(res$pref_concordance[1], 3)` | Good |
+
+: Model assessment at a glance {#tbl-assessment}
+
+The overall verdict is a model that discriminates well, calibrates acceptably,
+rests on a scale assumption that has been checked rather than assumed, and
+carries one clinically meaningful interaction. Its two reservations — mild
+non-proportionality in age and GCS reduction, and an implausible protective
+association for lipid profile — are both stated openly rather than smoothed away.
+
+<br>
+
+# References
+
+::: {#refs}
+:::
