@@ -1,6 +1,6 @@
 # Survival Analysis for Health and Medicine (2026)
 
-The webpage is (here)<https://drkamarul.github.io/Survival-Analysis-2026/>
+The webpage is <here>(https://drkamarul.github.io/Survival-Analysis-2026/)
 
 Teaching notes for MPH/DrPH students.
 
